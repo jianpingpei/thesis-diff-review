@@ -132,6 +132,20 @@ const FILTER_OPTIONS: Array<{ key: "all" | HunkStatus; label: string }> = [
 ];
 
 const app = new App({ name: "thesis-diff-review", version: "1.2.0" });
+const localPanel = location.hostname === "127.0.0.1" && /^#[a-f0-9]{48}$/.test(location.hash);
+const reviewToken = location.hash.slice(1);
+if (localPanel) window.addEventListener("hashchange", () => location.reload());
+
+const callPanel: App["callServerTool"] = async (params) => {
+  if (!localPanel) return app.callServerTool(params);
+  const response = await fetch("/panel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Review-Token": reviewToken },
+    body: JSON.stringify(params),
+  });
+  if (!response.ok) throw new Error("请在 Codex 中重新打开本轮审阅面板");
+  return response.json();
+};
 
 let currentSession: SessionPayload | null = null;
 let recentSessions: SessionSummary[] = [];
@@ -140,6 +154,8 @@ let viewMode: "unified" | "split" = "unified";
 let baselineMode: "original" | "prev" = "original";
 let focusedIndex = 0;
 const saveTimers = new Map<string, number>();
+const saving = new Set<Promise<void>>();
+const failedSaves = new Set<string>();
 const expandedTables = new Set<string>();
 const mediaCache = new Map<string, Promise<MediaPayload>>();
 let activeMediaFetches = 0;
@@ -254,16 +270,15 @@ function enqueueMediaFetch(
   const task = new Promise<MediaPayload>((resolve) => {
     const start = () => {
       activeMediaFetches++;
-      app
-        .callServerTool({
-          name: "app_get_media",
-          arguments: {
-            session_dir: sessionDir,
-            side,
-            target,
-            max_width: maxWidth,
-          },
-        })
+      callPanel({
+        name: "app_get_media",
+        arguments: {
+          session_dir: sessionDir,
+          side,
+          target,
+          max_width: maxWidth,
+        },
+      })
         .then((res) => {
           const sc = res.structuredContent as unknown as MediaPayload | undefined;
           if (!res.isError && sc?.ok && sc.data_uri) {
@@ -790,7 +805,13 @@ function renderDiffBody(h: Hunk): HTMLElement {
   return wrap;
 }
 
-async function saveDecision(
+function saveDecision(...args: Parameters<typeof persistDecision>) {
+  const pending = persistDecision(...args);
+  saving.add(pending);
+  return pending.finally(() => saving.delete(pending));
+}
+
+async function persistDecision(
   hunkId: string,
   status: HunkStatus,
   comment?: string,
@@ -812,7 +833,7 @@ async function saveDecision(
 
   setSaveStatus("保存中…");
   try {
-    const res = await app.callServerTool({
+    const res = await callPanel({
       name: "app_save_decision",
       arguments: {
         session_dir: currentSession.session_dir,
@@ -821,17 +842,15 @@ async function saveDecision(
         comment: hunk.comment,
       },
     });
-    if (res.isError) {
-      setSaveStatus("保存失败");
-      showToast("保存失败，请重试");
-      return;
-    }
+    if (res.isError) throw new Error("请重新保存本条意见");
+    failedSaves.delete(hunkId);
     const payload = res.structuredContent as { counts?: SessionPayload["counts"]; status?: string } | undefined;
     if (payload?.counts) currentSession.counts = payload.counts;
     if (payload?.status) currentSession.status = payload.status;
-    setSaveStatus("已保存");
+    setSaveStatus(failedSaves.size ? "有意见未保存" : saving.size > 1 ? "保存中…" : "已保存");
     renderHeaderAndFooter();
   } catch (err) {
+    failedSaves.add(hunkId);
     setSaveStatus("保存失败");
     showToast(`保存出错: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -866,14 +885,13 @@ function flushCommentSave(hunkId: string): Promise<void> | undefined {
 }
 
 async function flushAllCommentSaves() {
-  const pending: Promise<void>[] = [];
-  for (const hunkId of Array.from(saveTimers.keys())) {
-    const p = flushCommentSave(hunkId);
-    if (p) pending.push(p);
+  for (const hunkId of Array.from(saveTimers.keys())) void flushCommentSave(hunkId);
+  await Promise.all(saving);
+  if (failedSaves.size) {
+    showToast("请先重新保存 " + [...failedSaves].join("、") + " 的审阅意见");
+    return false;
   }
-  if (pending.length > 0) {
-    await Promise.all(pending);
-  }
+  return true;
 }
 
 function renderFilterPills() {
@@ -982,10 +1000,10 @@ function renderHeaderAndFooter() {
     btnPrimarySubmit.textContent = `还有 ${counts.pending} 条待审`;
   } else if (counts.rejected > 0 || counts.reverted > 0) {
     btnPrimarySubmit.disabled = false;
-    btnPrimarySubmit.textContent = `提交反馈，让 AI 修改（不通过 ${counts.rejected} / 放弃 ${counts.reverted}）`;
+    btnPrimarySubmit.textContent = localPanel ? "复制返工指令给 Codex" : `提交反馈，让 AI 修改（不通过 ${counts.rejected} / 放弃 ${counts.reverted}）`;
   } else {
     btnPrimarySubmit.disabled = false;
-    btnPrimarySubmit.textContent = "全部通过，写入正式论文并验收";
+    btnPrimarySubmit.textContent = localPanel ? "复制定稿指令给 Codex" : "全部通过，写入正式论文并验收";
   }
 }
 
@@ -1189,6 +1207,7 @@ function render() {
 
 function applyPayload(payload: SessionPayload | undefined) {
   if (!payload) return;
+  failedSaves.clear();
   currentSession = payload;
   if (Array.isArray(payload.recent_sessions)) {
     recentSessions = payload.recent_sessions;
@@ -1196,25 +1215,29 @@ function applyPayload(payload: SessionPayload | undefined) {
   render();
 }
 
+let loadSequence = 0;
 async function loadSession(sessionDir?: string) {
+  const seq = ++loadSequence;
   try {
-    const res = await app.callServerTool({
+    const res = await callPanel({
       name: "app_get_session",
       arguments: sessionDir ? { session_dir: sessionDir } : {},
     });
-    if (!res.isError && res.structuredContent) {
-      applyPayload(res.structuredContent as unknown as SessionPayload);
-    }
+    if (seq !== loadSequence) return;
+    if (res.isError || !res.structuredContent) throw new Error("请重新打开审阅面板");
+    applyPayload(res.structuredContent as unknown as SessionPayload);
   } catch (err) {
-    showToast(`加载会话失败: ${err instanceof Error ? err.message : String(err)}`);
+    if (seq !== loadSequence) return;
+    stateBannerEl.classList.remove("hidden");
+    stateBannerEl.textContent = `加载会话失败。${err instanceof Error ? err.message : String(err)}`;
   }
 }
 
 async function handleBatchApprove() {
   if (!currentSession?.session_dir) return;
-  await flushAllCommentSaves();
+  if (!(await flushAllCommentSaves())) return;
   try {
-    const res = await app.callServerTool({
+    const res = await callPanel({
       name: "app_batch_approve_remaining",
       arguments: { session_dir: currentSession.session_dir, only_pending: true },
     });
@@ -1231,33 +1254,36 @@ async function handleBatchApprove() {
 
 async function handlePrimarySubmit() {
   if (!currentSession?.session_dir) return;
-  await flushAllCommentSaves();
+  if (!(await flushAllCommentSaves())) return;
   const hunks = currentSession.hunks ?? [];
   const counts = computeCounts(hunks);
   const allApproved = counts.pending === 0 && counts.rejected === 0 && counts.reverted === 0 && counts.total > 0;
 
+  const session = `论文审阅会话 ${currentSession.session_id} 第 ${currentSession.round} 轮`;
   const messageText = allApproved
-    ? `我在论文 Diff 审阅面板（会话 ${currentSession.session_id}，第 ${currentSession.round} 轮）已全部通过全部 ${counts.approved} 条修改。请调用 finalize_review_session 备份并写入正式论文，然后运行目录/PDF同步与验收脚本。`
-    : `我在论文 Diff 审阅面板（会话 ${currentSession.session_id}，第 ${currentSession.round} 轮）已完成审阅：通过 ${counts.approved} 条，不通过 ${counts.rejected} 条，放弃修改 ${counts.reverted} 条。请调用 get_review_feedback 读取我的具体意见，先回退放弃项，再修订不通过项，完成后重新打开审阅面板。`;
+    ? `${session} 的 ${counts.approved} 条修改均已通过。请核对反馈，备份并写入正式稿，按项目要求验收。`
+    : `${session} 已审完。请读取我的批注，先回退放弃项，再修订未通过项，完成后重新打开审阅面板。`;
 
-  const caps = app.getHostCapabilities();
+  const caps = localPanel ? undefined : app.getHostCapabilities();
   if (caps?.message) {
     try {
-      await app.sendMessage({
+      const result = await app.sendMessage({
         role: "user",
         content: [{ type: "text", text: messageText }],
       });
-      showToast("已提交至对话窗口");
-      return;
+      if (!result.isError) {
+        showToast("已提交至对话窗口");
+        return;
+      }
     } catch {
       // Fallback below
     }
   }
   try {
     await navigator.clipboard.writeText(messageText);
-    showToast("当前宿主不支持直发消息，已复制反馈指令到剪贴板");
+    showToast("指令已复制，请粘贴到当前对话并发送");
   } catch {
-    showToast(messageText);
+    window.prompt("请复制指令，粘贴到当前对话并发送", messageText);
   }
 }
 
@@ -1351,7 +1377,10 @@ app.ontoolinput = () => {
 
 app.ontoolresult = (params) => {
   const sc = params.structuredContent as unknown as SessionPayload | undefined;
-  if (sc) {
+  if (sc?.session_dir && !sc.hunks) {
+    void loadSession(sc.session_dir);
+  } else if (sc) {
+    ++loadSequence;
     applyPayload(sc);
   }
 };
@@ -1361,10 +1390,11 @@ app.onhostcontextchanged = (params) => {
 };
 
 async function init() {
+  if (localPanel) return loadSession();
   try {
     await app.connect();
     applyHostContext(app.getHostContext());
-    if (!currentSession) {
+    if (!currentSession && loadSequence === 0) {
       await loadSession();
     }
   } catch (err) {

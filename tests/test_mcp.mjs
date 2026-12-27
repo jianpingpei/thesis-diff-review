@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
+const codex = process.argv.includes("--codex");
 const serverEntry = path.join(pluginRoot, "dist", "server.cjs");
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "thesis-diff-mcp-"));
 const dataDir = path.join(tmpDir, "data");
@@ -22,14 +23,16 @@ execFileSync(
   { stdio: "inherit" }
 );
 
-const proc = spawn(process.execPath, [serverEntry, `--data-dir=${dataDir}`, `--plugin-root=${pluginRoot}`], {
+const args = codex ? [serverEntry, "--codex"] : [serverEntry, `--data-dir=${dataDir}`, `--plugin-root=${pluginRoot}`];
+const proc = spawn(process.execPath, args, {
+  env: { ...process.env, CODEX_HOME: tmpDir },
   stdio: ["pipe", "pipe", "pipe"],
 });
 
 let buf = "";
 const pending = new Map();
-proc.stdout.on("data", (chunk) => {
-  buf += chunk.toString("utf-8");
+proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+  buf += chunk;
   const lines = buf.split("\n");
   buf = lines.pop() || "";
   for (const line of lines) {
@@ -67,6 +70,7 @@ try {
   const openTool = tools.find((t) => t.name === "open_diff_review");
   assert.ok(openTool);
   assert.equal(openTool._meta?.ui?.resourceUri, "ui://thesis-diff/app-v3.html");
+  assert.equal(openTool._meta?.["openai/ui"]?.entrypoints[0].type, "thread");
   const ep = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0];
   assert.equal(ep?.type, "aux_pane");
   assert.equal(ep?.hideFloatingComposer, true);
@@ -74,6 +78,7 @@ try {
   const readRes = await rpc("resources/read", { uri: "ui://thesis-diff/app-v3.html" });
   const content = readRes.result?.contents?.[0];
   assert.equal(content?.mimeType, "text/html;profile=mcp-app");
+  assert.equal(content._meta?.["openai/ui"]?.preferredDisplayMode, "fullscreen");
   assert.ok(content.text.includes("renderToString"), "Expected bundled KaTeX");
   assert.ok(content.text.includes("data:font/woff2;base64,"), "Expected inlined woff2 fonts");
   assert.ok(!/<(?:script|link)[^>]+(?:src|href)=["']https?:\/\//i.test(content.text), "No external script/link tags");
@@ -111,7 +116,47 @@ try {
   assert.ok(!mediaRes.result?.isError);
   assert.ok(mediaRes.result?.structuredContent?.data_uri?.startsWith("data:image/png;base64,"));
 
-  console.log("ALL MCP SMOKE TESTS PASSED");
+  if (codex) {
+    const call = async (name, params = {}) =>
+      (await rpc("tools/call", { name, arguments: { session_dir: sessionDir, ...params } })).result.structuredContent;
+    const candidate = prepRes.result.structuredContent.candidate_path;
+    execFileSync("python", ["-c", `import sys
+sys.path.insert(0, sys.argv[1])
+from test_engine import modify_docx, W, Path
+modify_docx(Path(sys.argv[2]), lambda b: next(t for t in b.iter(W + "t") if t.text == "25%").__setattr__("text", "20%"))`,
+      path.join(pluginRoot, "tests"), candidate]);
+    const review = await call("open_diff_review", { sync: true });
+    assert.equal(review.counts.pending, 1);
+    const url = new URL(review.review_url);
+    assert.equal(url.hostname, "127.0.0.1");
+    assert.equal(await (await fetch(url)).text(), content.text);
+    const panel = (name, params = {}, token = url.hash.slice(1)) => fetch(url.origin + "/panel", {
+      method: "POST",
+      headers: { origin: url.origin, "content-type": "application/json", "x-review-token": token },
+      body: JSON.stringify({ name, arguments: params }),
+    });
+    assert.equal((await panel("app_get_session", {}, "invalid")).status, 403);
+    assert.equal((await panel("finalize_review_session")).status, 403);
+    assert.equal((await panel("app_get_session", { session_dir: tmpDir })).status, 403);
+    const data = (await (await panel("app_get_session")).json()).structuredContent;
+    assert.equal(data.recent_sessions, undefined);
+    await panel("app_save_decision", { hunk_id: data.hunks[0].id, status: "rejected", comment: "核对表格" });
+    assert.equal((await call("get_review_feedback")).rejected[0].comment, "核对表格");
+    await panel("app_save_decision", { hunk_id: data.hunks[0].id, status: "approved" });
+    const approved = fs.readFileSync(candidate);
+    fs.appendFileSync(candidate, "unreviewed");
+    assert.equal((await call("finalize_review_session")).error, "CANDIDATE_CHANGED");
+    fs.writeFileSync(candidate, approved);
+    const original = fs.readFileSync(sampleDocx);
+    const final = await call("finalize_review_session");
+    assert.deepEqual(fs.readFileSync(final.backup_path), original);
+    assert.deepEqual(fs.readFileSync(sampleDocx), approved);
+    assert.equal((await panel("app_get_session")).status, 403);
+    assert.equal((await call("open_diff_review", { sync: true })).error, "SESSION_FINALIZED");
+  } else {
+    assert.equal(openRes.result.structuredContent.review_url, undefined);
+  }
+  console.log(codex ? "ALL CODEX REVIEW TESTS PASSED" : "ALL MCP SMOKE TESTS PASSED");
 } finally {
   proc.kill();
   fs.rmSync(tmpDir, { recursive: true, force: true });

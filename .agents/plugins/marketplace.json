@@ -1,0 +1,20 @@
+{
+  "name": "thesis-tools",
+  "interface": {
+    "displayName": "Thesis Tools"
+  },
+  "plugins": [
+    {
+      "name": "thesis-diff-review",
+      "source": {
+        "source": "local",
+        "path": "./dist/thesis-diff-review"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

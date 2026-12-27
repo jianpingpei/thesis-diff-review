@@ -4,9 +4,9 @@
 [![Antigravity MCP App](https://img.shields.io/badge/Antigravity-MCP%20App-6f42c1.svg)](https://github.com/jianpingpei/thesis-diff-review)
 [![KaTeX Offline](https://img.shields.io/badge/KaTeX-Offline%20Bundled-2ea44f.svg)](https://katex.org/)
 
-Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis and academic paper revisions** in Antigravity — with **offline KaTeX rendering of Word OMML formulas**, **per-hunk approve/reject/revert**, **cross-round XML lock protection**, and **atomic backup finalization**.
+Review DOCX thesis and paper revisions in **Codex** or **Antigravity**. Compare text, Word equations, tables and figures, leave comments, and approve or revert individual changes before saving the final document.
 
-在 Antigravity 侧边栏以 `git diff` 形式逐条审阅 Word (`.docx`) 论文修改：支持离线 **KaTeX 公式直渲**、红删绿增字符级对比、表格单元格级差异、跨轮次**已通过段落锁定保护**、单条放弃回退，以及全通过后自动备份写回正式文档。
+在 Codex 或 Antigravity 中逐条审阅 Word 论文修改。面板用红色和绿色标示删改，支持离线公式渲染、表格单元格对比和插图预览。已通过的段落在下一轮受到保护，定稿时先备份再写回。
 
 <p align="center">
   <img src="assets/preview.png" alt="Thesis Diff Review sidebar preview with synthetic demo data" width="820" />
@@ -29,7 +29,7 @@ Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis a
   - `katex.min.css` 与 20 个 `.woff2` 字体全部转为 base64 内联打包进单文件 `dist/app.html`，零外链请求，满足严格 CSP 隔离环境。
 - **逐条审批与自动回传 / Per-Hunk Review Loop**
   - 每条修改支持 **通过（a）**、**不通过（r）+ 行内批注**、**放弃修改（u）**，批注自动防抖保存至本地 `session.json`。
-  - 全部处理完毕后，点击底部按钮通过 `app.sendMessage()` 一键把返工意见或定稿指令发回当前对话。
+  - 支持 `app.sendMessage()` 的面板可把指令发回对话。浏览器版会复制指令，粘贴到当前对话发送即可。
 - **隔离修改与多轮保护 / Staging Isolation & Lock Guard**
   - 所有编辑仅发生在 `candidate.docx` 上，只读保留 `base.docx`。
   - 进入下一轮同步时，自动校验已标记“通过”的段落 XML 哈希；一旦被误改立即拦截（`LOCKED_HUNK_MODIFIED`）。
@@ -40,7 +40,7 @@ Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis a
 
 ## 环境要求 / Requirements
 
-- **Antigravity Desktop**（支持 MCP App `aux_pane` 侧边栏插件）
+- **Codex**（支持 `codex plugin` 的版本）或 **Antigravity Desktop**
 - **Node.js** `>= 20`
 - **Python** `>= 3.10`，以及 `lxml >= 5.0.0`（可选 `Pillow >= 10.0.0`，用于大图自动缩放与 WebP 预览转码）
 
@@ -48,7 +48,27 @@ Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis a
 
 ## 安装 / Installation
 
-### 方式一：下载预编译包（推荐，零构建）
+### Codex 本地安装
+
+在包含 Codex 适配代码的源码根目录执行以下命令。确保 `node` 和 `python` 在 Codex 的运行环境中可用。
+
+```sh
+python -m pip install -r requirements.txt
+npm ci
+npm run build:codex
+codex plugin marketplace add .
+codex plugin add thesis-diff-review@thesis-tools
+codex mcp get review
+```
+
+在新的 Codex 对话中输入「请修改指定段落，打开论文 Diff 面板让我逐条审阅」。已打开的对话若尚未加载插件，重启 Codex 后再试。
+
+- `open_diff_review` 返回 `review_url`。可用 Codex 内置浏览器或本机浏览器打开。支持原生 MCP Apps 的宿主也可直接加载同一面板。
+- 本机链接只绑定当前会话和轮次。重新打开该会话、执行回退、完成定稿或退出 MCP 进程时旧链接失效，最长有效期为 12 小时。可用 `sync: false` 重新查看。页面只能读取本轮内容和图片、保存审阅决定或批量通过待审项。写回正式稿需由 Codex 调用定稿工具。
+- Codex 在 `$CODEX_HOME/thesis-diff-review/` 下记录最近会话，默认位于 `~/.codex/thesis-diff-review/`。审阅文件仍在文档所在项目的 `修订稿/.review_sessions/` 或 `.review_sessions/`。要查看 Antigravity 的历史会话，请指定原有的会话目录。
+- 安装源是当前仓库的 `dist/thesis-diff-review/`，保留本地源码目录。更新时重新运行 `npm run build:codex` 和 `codex plugin add thesis-diff-review@thesis-tools`。
+
+### Antigravity 预编译包
 
 1. 前往 [Releases](https://github.com/jianpingpei/thesis-diff-review/releases) 下载 `thesis-diff-review-v1.2.0.zip`。
 2. 解压至 Antigravity 全局插件目录：
@@ -60,7 +80,7 @@ Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis a
    ```
 4. 在 Antigravity 插件管理页确认 **Thesis Diff Review** 已启用即可使用。
 
-### 方式二：从源码构建
+### Antigravity 源码构建
 
 ```bash
 git clone https://github.com/jianpingpei/thesis-diff-review.git ~/.gemini/config/plugins/thesis-diff-review
@@ -76,10 +96,10 @@ npm run build
 
 1. **创建会话**：AI 调用 `prepare_review_session` 复制出 `base.docx` 与 `candidate.docx`。
 2. **修改候选稿**：AI 仅编辑 `candidate.docx`，保留原有公式、书签与表格样式。
-3. **打开审阅面板**：AI 调用 `open_diff_review` 在右侧打开交互式 Diff 面板。
+3. **打开审阅面板**。AI 调用 `open_diff_review`，作者在面板中逐条审阅。每轮编辑后使用 `sync: true`，查看历史用 `sync: false`。
 4. **多轮核对与落盘**：
    - 有“不通过”或“放弃修改”项时，AI 调用 `get_review_feedback` 与 `apply_reverted_hunks` 继续修订，已通过段落自动锁定。
-   - 全部通过后，AI 调用 `finalize_review_session` 校验哈希、备份原稿并写入正式文档。
+   - 回退或返工后重新同步差异。全部通过且作者要求定稿时，AI 调用 `finalize_review_session` 校验哈希、备份原稿并写入正式文档。Codex 会先核对候选稿与本轮快照，若返回 `CANDIDATE_CHANGED`，请重新同步审阅。
 
 **键盘快捷键**（输入框外生效）：`j` 下一条 · `k` 上一条 · `a` 通过 · `r` 不通过并聚焦批注 · `u` 放弃修改
 
@@ -90,7 +110,7 @@ npm run build
 | 工具名 | 可见性 | 作用 |
 | --- | --- | --- |
 | `prepare_review_session` | Model | 创建会话并隔离 `base.docx` / `candidate.docx` |
-| `open_diff_review` | Model + UI | 同步差异并在侧边栏打开审阅面板（`aux_pane`） |
+| `open_diff_review` | Model + UI | 同步差异并展示审阅面板，Codex 同时返回本机链接 |
 | `get_review_feedback` | Model | 读取当前轮次的通过 / 不通过意见 / 放弃项 |
 | `apply_reverted_hunks` | Model | 将标记放弃的修改安全还原为 `base.docx` 内容 |
 | `finalize_review_session` | Model | 校验外部变更后备份原稿并原子覆盖正式文档 |
@@ -111,7 +131,10 @@ thesis-diff-review/
 ├── python/docx_diff_engine.py      # DOCX 解析、OMML->LaTeX、Diff、锁校验与回退引擎
 ├── src/
 │   ├── server.ts                   # MCP 服务端（Model + App-only 工具）
+│   ├── local-review.ts             # Codex 本机浏览器入口
 │   └── ui/                         # 离线单文件前端（index.html, styles.css, app.ts）
+├── .agents/plugins/marketplace.json # Codex 本地插件市场
+├── scripts/package-codex.mjs       # 打包 Codex 插件与 MCP 配置
 ├── scripts/build.mjs               # esbuild 打包 + KaTeX CSS/woff2 内联
 ├── skills/thesis-diff-review/      # 配套 Agent 技能说明（SKILL.md）
 └── tests/                          # 自包含 Python 引擎与 MCP 冒烟测试

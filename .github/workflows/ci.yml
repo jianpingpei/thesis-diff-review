@@ -34,10 +34,10 @@ jobs:
         run: npm run typecheck
 
       - name: Build plugin bundles
-        run: npm run build
+        run: npm run build:codex
 
       - name: Run Python DOCX engine tests
         run: python tests/test_engine.py
 
       - name: Run MCP stdio smoke tests
-        run: node tests/test_mcp.mjs
+        run: npm run test:mcp

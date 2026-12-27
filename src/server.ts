@@ -5,7 +5,9 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { createLocalReview } from "./local-review";
 
 const execFileAsync = promisify(execFile);
 
@@ -13,9 +15,12 @@ const UI_RESOURCE_URI = "ui://thesis-diff/app-v3.html";
 const UI_MIME_TYPE = "text/html;profile=mcp-app";
 const MAX_RECENT_SESSIONS = 20;
 const MAX_PAYLOAD_BYTES = 900 * 1024; // stay safely under 1 MiB
+const codex = process.argv.slice(2).includes("--codex");
 
 function parseArgs(argv: string[]): { dataDir: string; pluginRoot: string } {
-  let dataDir = path.join(os.homedir(), ".gemini", "antigravity", "thesis-diff-review");
+  let dataDir = codex
+    ? path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "thesis-diff-review")
+    : path.join(os.homedir(), ".gemini", "antigravity", "thesis-diff-review");
   let pluginRoot = path.resolve(__dirname, "..");
 
   for (let i = 0; i < argv.length; i++) {
@@ -38,8 +43,19 @@ function parseArgs(argv: string[]): { dataDir: string; pluginRoot: string } {
 
 const { dataDir, pluginRoot } = parseArgs(process.argv.slice(2));
 const pythonScript = path.join(pluginRoot, "python", "docx_diff_engine.py");
+const htmlPath = process.env.THESIS_DIFF_APP_HTML || path.join(pluginRoot, "dist", "app.html");
+const panelActions = new Map<string, (args: Record<string, unknown>) => Promise<CallToolResult>>();
+const localReview = codex ? createLocalReview(htmlPath, panelActions, inOrder) : undefined;
 const latestSessionFile = path.join(dataDir, "latest_session.json");
 const recentSessionsFile = path.join(dataDir, "recent_sessions.json");
+
+// session.json uses read/modify/write. Run decisions and round changes in arrival order.
+let tail: Promise<unknown> = Promise.resolve();
+function inOrder<T>(action: () => Promise<T>) {
+  const result = tail.then(action);
+  tail = result.catch(() => {});
+  return result;
+}
 
 interface SessionIndexEntry {
   session_id: string;
@@ -131,17 +147,12 @@ async function listRecentSessions(): Promise<SessionIndexEntry[]> {
 }
 
 async function resolveSessionDir(explicit?: string): Promise<string | null> {
-  if (explicit && explicit.trim()) {
-    return path.resolve(explicit.trim());
-  }
-  const latest = await readJsonSafe<SessionIndexEntry | null>(latestSessionFile, null);
-  if (latest?.session_dir) {
-    return latest.session_dir;
-  }
-  return null;
+  const dir = explicit?.trim() || (await readJsonSafe<SessionIndexEntry | null>(latestSessionFile, null))?.session_dir;
+  if (!dir) return null;
+  return fs.realpath(dir).catch(() => path.resolve(dir));
 }
 
-function compactSessionPayload(session: Record<string, unknown>, counts: ReturnType<typeof computeCounts>) {
+function compactSessionPayload(session: Record<string, unknown>, counts: ReturnType<typeof computeCounts>, full = false) {
   const payload = {
     ok: true,
     empty: false,
@@ -169,6 +180,7 @@ function compactSessionPayload(session: Record<string, unknown>, counts: ReturnT
       : [],
   };
 
+  if (full) return payload;
   let serialized = JSON.stringify(payload);
   if (Buffer.byteLength(serialized, "utf-8") <= MAX_PAYLOAD_BYTES) {
     return payload;
@@ -224,7 +236,6 @@ server.registerResource(
     },
   },
   async () => {
-    const htmlPath = process.env.THESIS_DIFF_APP_HTML || path.join(pluginRoot, "dist", "app.html");
     const html = await fs.readFile(htmlPath, "utf-8");
     return {
       contents: [
@@ -233,6 +244,10 @@ server.registerResource(
           mimeType: UI_MIME_TYPE,
           text: html,
           _meta: {
+            "openai/ui": {
+              availableDisplayModes: ["inline", "fullscreen"],
+              preferredDisplayMode: "fullscreen",
+            },
             ui: {
               prefersBorder: false,
             },
@@ -293,8 +308,9 @@ server.registerTool(
   "open_diff_review",
   {
     title: "打开论文 Diff 审阅面板",
-    description:
-      "同步 candidate.docx 与 base.docx 的差异并在侧边栏打开交互式 Diff 审阅面板。全部参数可选；不传参数时打开最近一次审阅会话。",
+    description: codex
+      ? "同步候选稿差异，返回本机审阅链接 review_url。在 Codex 内置浏览器中展示给作者。查看历史时用 sync:false。"
+      : "同步 candidate.docx 与 base.docx 的差异并在侧边栏打开交互式 Diff 审阅面板。全部参数可选；不传参数时打开最近一次审阅会话。",
     inputSchema: {
       session_dir: z.string().optional().describe("审阅会话目录路径，缺省时读取最近一次会话"),
       sync: z.boolean().optional().describe("是否在打开前执行一次 diff 同步（传入 round_summary 或 reasons 时默认 true）"),
@@ -315,6 +331,7 @@ server.registerTool(
       ui: {
         resourceUri: UI_RESOURCE_URI,
       },
+      "openai/ui": { entrypoints: [{ type: "thread" }] },
       "com.google.antigravity/ui": {
         entrypoints: [
           {
@@ -326,7 +343,7 @@ server.registerTool(
       },
     },
   },
-  async ({ session_dir, sync, round_summary, reasons, allow_approved_override }) => {
+  async ({ session_dir, sync, round_summary, reasons, allow_approved_override }) => inOrder(async () => {
     const resolvedDir = await resolveSessionDir(session_dir);
     if (!resolvedDir) {
       return textResult({
@@ -348,6 +365,10 @@ server.registerTool(
       }
     }
     if (shouldSync) {
+      if (localReview) {
+        const current = await readJsonSafe<{ status: string } | null>(path.join(resolvedDir, "session.json"), null);
+        if (current?.status === "finalized") return textResult({ ok: false, error: "SESSION_FINALIZED" }, true);
+      }
       let tempReasonsPath: string | null = null;
       try {
         const args = ["sync", "--session-dir", resolvedDir];
@@ -387,12 +408,19 @@ server.registerTool(
       counts,
     });
 
+    if (localReview) {
+      const review_url = await localReview.open(resolvedDir, Number(session.round));
+      return textResult({
+        ok: true, review_url, session_id: session.session_id, session_dir: resolvedDir,
+        title: session.title, round: session.round, status: session.status, counts,
+      });
+    }
     const compact = compactSessionPayload(session, counts);
     return textResult({
       ...compact,
       recent_sessions: await listRecentSessions(),
     });
-  }
+  })
 );
 
 // Tool 3: get_review_feedback
@@ -465,14 +493,15 @@ server.registerTool(
       session_dir: z.string().optional().describe("审阅会话目录路径，缺省时读取最近一次会话"),
     },
   },
-  async ({ session_dir }) => {
+  async ({ session_dir }) => inOrder(async () => {
     const resolvedDir = await resolveSessionDir(session_dir);
     if (!resolvedDir) {
       return textResult({ ok: false, error: "NO_ACTIVE_SESSION", message: "当前没有可用的审阅会话。" }, true);
     }
     const res = await runPython(["apply-reverts", "--session-dir", resolvedDir]);
+    if (res.ok && Array.isArray(res.applied) && res.applied.length) localReview?.revoke(resolvedDir);
     return textResult(res, !res.ok);
-  }
+  })
 );
 
 // Tool 5: finalize_review_session
@@ -486,15 +515,31 @@ server.registerTool(
       backup_dir: z.string().optional().describe("可选备份目录"),
     },
   },
-  async ({ session_dir, backup_dir }) => {
+  async ({ session_dir, backup_dir }) => inOrder(async () => {
     const resolvedDir = await resolveSessionDir(session_dir);
     if (!resolvedDir) {
       return textResult({ ok: false, error: "NO_ACTIVE_SESSION", message: "当前没有可用的审阅会话。" }, true);
+    }
+    if (localReview) {
+      const session = await readJsonSafe<{ status: string; round: number } | null>(path.join(resolvedDir, "session.json"), null);
+      if (!session) return textResult({ ok: false, error: "SESSION_NOT_FOUND" }, true);
+      if (session.status !== "approved" || session.round < 1) {
+        return textResult({ ok: false, error: "UNRESOLVED_HUNKS", message: "请先同步差异并完成本轮审阅。" }, true);
+      }
+      // A browser approval only covers the candidate shown in that review round.
+      const [snapshot, candidate] = await Promise.all([
+        fs.readFile(path.join(resolvedDir, "rounds", `round_${session.round}.docx`)),
+        fs.readFile(path.join(resolvedDir, "candidate.docx")),
+      ]);
+      if (!snapshot.equals(candidate)) {
+        return textResult({ ok: false, error: "CANDIDATE_CHANGED", message: "候选稿已变化，请重新同步差异并交由作者审阅。" }, true);
+      }
     }
     const args = ["finalize", "--session-dir", resolvedDir];
     if (backup_dir) args.push("--backup-dir", backup_dir);
     const res = await runPython(args);
     if (!res.ok) return textResult(res, true);
+    localReview?.revoke(resolvedDir);
 
     const getRes = await runPython(["get-session", "--session-dir", resolvedDir]);
     if (getRes.ok) {
@@ -511,11 +556,25 @@ server.registerTool(
       });
     }
     return textResult(res);
-  }
+  })
 );
 
-// App-only Tools
-server.registerTool(
+// Reuse the same schemas and handlers in MCP Apps and the local review page.
+function registerPanelTool<S extends z.ZodRawShape>(
+  name: string,
+  config: { title: string; description: string; inputSchema: S },
+  handler: (args: z.infer<z.ZodObject<S>>, local: boolean) => Promise<CallToolResult>
+) {
+  const schema = z.object(config.inputSchema);
+  panelActions.set(name, (input) => handler(schema.parse(input), true));
+  const invoke = async (input: unknown) => {
+    const run = () => handler(schema.parse(input), false);
+    return name === "app_get_media" ? run() : inOrder(run);
+  };
+  server.registerTool(name, { ...config, inputSchema: schema, _meta: { ui: { visibility: ["app"] } } }, invoke);
+}
+
+registerPanelTool(
   "app_get_session",
   {
     title: "获取会话详情（界面内部）",
@@ -523,13 +582,8 @@ server.registerTool(
     inputSchema: {
       session_dir: z.string().optional(),
     },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
   },
-  async ({ session_dir }) => {
+  async ({ session_dir }, local) => {
     const resolvedDir = await resolveSessionDir(session_dir);
     if (!resolvedDir) {
       return textResult({ ok: true, empty: true, recent_sessions: await listRecentSessions() });
@@ -538,6 +592,10 @@ server.registerTool(
     if (!getRes.ok) return textResult(getRes, true);
     const session = getRes.session as Record<string, unknown>;
     const counts = (getRes.counts as ReturnType<typeof computeCounts>) ?? computeCounts(session.hunks as Array<{ status?: string }>);
+    if (local) {
+      const payload = compactSessionPayload(session, counts, true);
+      return { content: [], structuredContent: { ...payload, session_dir: resolvedDir } };
+    }
     return textResult({
       ...compactSessionPayload(session, counts),
       recent_sessions: await listRecentSessions(),
@@ -545,7 +603,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerPanelTool(
   "app_save_decision",
   {
     title: "保存单条审阅结论（界面内部）",
@@ -555,11 +613,6 @@ server.registerTool(
       hunk_id: z.string(),
       status: z.enum(["pending", "approved", "rejected", "reverted"]),
       comment: z.string().optional(),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
     },
   },
   async ({ session_dir, hunk_id, status, comment }) => {
@@ -571,7 +624,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerPanelTool(
   "app_batch_approve_remaining",
   {
     title: "其余全部通过（界面内部）",
@@ -579,11 +632,6 @@ server.registerTool(
     inputSchema: {
       session_dir: z.string(),
       only_pending: z.boolean().optional(),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
     },
   },
   async ({ session_dir, only_pending }) => {
@@ -613,7 +661,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerPanelTool(
   "app_get_media",
   {
     title: "按需读取文档图片（界面内部）",
@@ -623,11 +671,6 @@ server.registerTool(
       side: z.enum(["base", "candidate", "prev"]),
       target: z.string(),
       max_width: z.number().int().min(120).max(2400).optional(),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
     },
   },
   async ({ session_dir, side, target, max_width }) => {
