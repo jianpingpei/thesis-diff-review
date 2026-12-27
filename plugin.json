@@ -2,7 +2,7 @@
   "name": "thesis-diff-review",
   "displayName": "Thesis Diff Review",
   "description": "Interactive git-diff style sidebar review for DOCX thesis revisions: inspect character-level diffs, approve or reject hunks with comments, lock approved paragraphs across rounds, revert individual hunks, and finalize verified DOCX files.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": {
     "name": "muguo",
     "url": "https://github.com/jianpingpei"

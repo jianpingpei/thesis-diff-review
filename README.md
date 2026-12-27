@@ -18,9 +18,12 @@ Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis a
 
 ## 核心特性 / Features
 
-- **字符级红删绿增 & 三线表对比 / Character & Table-Cell Diff**
+- **字符级红删绿增 & 三线表直渲 / Character & Academic Table Diff**
   - 按章节层级解析 Word 文档，支持**上下合并（Unified）**与**左右分栏（Split）**两种视图。
-  - 自动识别表格行/列改动，高亮变更单元格并展示行内差异。
+  - 还原真实学术**三线表**（支持跨列 `w:gridSpan`、跨行 `w:vMerge`、表头识别及无边框子图网格），高亮修改单元格并展示行内差异；超过 10 行且无跨行合并的大表默认折叠未改动行，支持一键展开。
+- **插图直渲与并排对比 / Inline Image Diff & Lightbox**
+  - 按需从 `base.docx` / `candidate.docx` 提取嵌入图片，通过 Pillow 自动缩放为适合侧边栏的体积（严格控制在单次工具返回上限内）。
+  - 图片替换时在合并视图中自动左右并排展示「旧图 / 新图」，白底画布兼容深浅色主题，点击图片可打开全屏放大预览（`Esc` 关闭）。
 - **离线 KaTeX 公式渲染 / Offline KaTeX OMML Rendering**
   - 内置 `omml_to_latex` 转换器，支持分式 `m:f`、上下标 `m:sSub`/`m:sSup`/`m:sSubSup`、重音符 `m:acc`（`\hat` / `\bar` / `\tilde`）、根式 `m:rad`、求和/连乘 `m:nary`、上下限 `m:limLow`、定界符 `m:d`、矩阵/分段函数 `m:m` 以及公式内中文 `\text{...}`。
   - `katex.min.css` 与 20 个 `.woff2` 字体全部转为 base64 内联打包进单文件 `dist/app.html`，零外链请求，满足严格 CSP 隔离环境。
@@ -39,7 +42,7 @@ Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis a
 
 - **Antigravity Desktop**（支持 MCP App `aux_pane` 侧边栏插件）
 - **Node.js** `>= 20`
-- **Python** `>= 3.10`，以及 `lxml >= 5.0.0`
+- **Python** `>= 3.10`，以及 `lxml >= 5.0.0`（可选 `Pillow >= 10.0.0`，用于大图自动缩放与 WebP 预览转码）
 
 ---
 
@@ -47,13 +50,13 @@ Interactive `git diff`-style sidebar review plugin (MCP App) for **DOCX thesis a
 
 ### 方式一：下载预编译包（推荐，零构建）
 
-1. 前往 [Releases](https://github.com/jianpingpei/thesis-diff-review/releases) 下载 `thesis-diff-review-v1.1.0.zip`。
+1. 前往 [Releases](https://github.com/jianpingpei/thesis-diff-review/releases) 下载 `thesis-diff-review-v1.2.0.zip`。
 2. 解压至 Antigravity 全局插件目录：
    - Windows: `%USERPROFILE%\.gemini\config\plugins\thesis-diff-review\`
    - macOS / Linux: `~/.gemini/config/plugins/thesis-diff-review/`
 3. 安装 Python 依赖：
    ```bash
-   pip install lxml
+   pip install lxml Pillow
    ```
 4. 在 Antigravity 插件管理页确认 **Thesis Diff Review** 已启用即可使用。
 
@@ -95,6 +98,7 @@ npm run build
 | `app_save_decision` | App | 实时保存单条审批状态与批注 |
 | `app_batch_approve_remaining` | App | 一键将其余待审项标记为通过 |
 | `app_list_sessions` | App | 列出最近审阅会话 |
+| `app_get_media` | App | 按需提取并缩放 `base` / `candidate` / `prev` 文档中的嵌入图片 |
 
 ---
 

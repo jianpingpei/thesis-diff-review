@@ -9,7 +9,7 @@ import { z } from "zod";
 
 const execFileAsync = promisify(execFile);
 
-const UI_RESOURCE_URI = "ui://thesis-diff/app-katex-v2.html";
+const UI_RESOURCE_URI = "ui://thesis-diff/app-v3.html";
 const UI_MIME_TYPE = "text/html;profile=mcp-app";
 const MAX_RECENT_SESSIONS = 20;
 const MAX_PAYLOAD_BYTES = 900 * 1024; // stay safely under 1 MiB
@@ -207,7 +207,7 @@ function textResult(obj: unknown, isError = false) {
 
 const server = new McpServer({
   name: "thesis-diff-review",
-  version: "1.1.0",
+  version: "1.2.0",
 });
 
 // UI Resource
@@ -610,6 +610,42 @@ server.registerTool(
   async () => {
     const sessions = await listRecentSessions();
     return textResult({ ok: true, sessions });
+  }
+);
+
+server.registerTool(
+  "app_get_media",
+  {
+    title: "按需读取文档图片（界面内部）",
+    description: "从 base/candidate/prev DOCX 提取并按需缩放嵌入图片为 base64 data URI。",
+    inputSchema: {
+      session_dir: z.string(),
+      side: z.enum(["base", "candidate", "prev"]),
+      target: z.string(),
+      max_width: z.number().int().min(120).max(2400).optional(),
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"],
+      },
+    },
+  },
+  async ({ session_dir, side, target, max_width }) => {
+    const args = ["get-media", "--session-dir", session_dir, "--side", side, "--target", target];
+    if (max_width !== undefined) {
+      args.push("--max-width", String(max_width));
+    }
+    const res = await runPython(args);
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: res.ok ? `media:${target}` : JSON.stringify(res),
+        },
+      ],
+      structuredContent: res as Record<string, unknown>,
+      isError: !res.ok,
+    };
   }
 );
 

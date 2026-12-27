@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import datetime as dt
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -53,6 +55,7 @@ CHAPTER_RE = re.compile(r"^第\s*\d+\s*章")
 SECTION_RE = re.compile(r"^(\d+\.\d+(?:\.\d+){0,2})\s+")
 TOKEN_RE = re.compile(r"⟨[^⟩]+⟩|[A-Za-z0-9_.\-%/+]+|[\u4e00-\u9fff]|[^\s]|\s+")
 MATH_FORMAT_VERSION = "latex_v1"
+RENDER_FORMAT_VERSION = "rich_v2"
 EQ_NUM_ONLY_RE = re.compile(r"^\s*[（(]?\s*\d+-\d+[a-zA-Z]?\s*[）)]?\s*$")
 
 UNICODE_TO_LATEX: dict[str, str] = {
@@ -683,11 +686,10 @@ def format_media_placeholder(el: etree._Element, rels: dict[str, str], media_has
             rid = node.get(attr)
             if rid and rid in rels:
                 target = normalize_media_target(rels[rid])
-                base = Path(target).name
                 digest = media_hashes.get(target, "")[:8]
                 if digest:
-                    return f"⟨图: {base}#{digest}⟩"
-                return f"⟨图: {base}⟩"
+                    return f"⟨IMG:{target}#{digest}⟩"
+                return f"⟨IMG:{target}⟩"
     return "⟨图: embedded⟩"
 
 
@@ -802,18 +804,11 @@ def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, 
             if text.strip():
                 last_non_empty_text = text.strip()
         elif child.tag == f"{W}tbl":
-            rows: list[list[str]] = []
-            for tr in child.findall(f"{W}tr"):
-                row_cells: list[str] = []
-                for tc in tr.findall(f"{W}tc"):
-                    cell_paras = [
-                        extract_inline_text(p, rels, media_hashes).strip()
-                        for p in tc.findall(f"{W}p")
-                    ]
-                    row_cells.append("\n".join(cp for cp in cell_paras if cp))
-                rows.append(row_cells)
-            table_title = last_non_empty_text if CAPTION_RE.match(last_non_empty_text) else ""
+            rows, rich_rows, has_vmerge = parse_table_structure(child, rels, media_hashes)
             flat_text = "\n".join(" | ".join(r) for r in rows)
+            tentative_title = last_non_empty_text if CAPTION_RE.match(last_non_empty_text) else ""
+            is_layout_grid = detect_layout_grid_table(child, flat_text, tentative_title)
+            table_title = "" if is_layout_grid else tentative_title
             section = " > ".join(h for h in heading_stack if h) or "文档开头"
             xml_hash = canonical_element_hash(child, rels, media_hashes)
             blocks.append(
@@ -822,6 +817,9 @@ def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                     "tag": "tbl",
                     "text": flat_text,
                     "rows": rows,
+                    "rich_rows": rich_rows,
+                    "is_layout_grid": is_layout_grid,
+                    "has_vmerge": has_vmerge,
                     "table_title": table_title,
                     "section": section,
                     "heading_level": None,
@@ -832,8 +830,7 @@ def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                     "media_refs": collect_referenced_media(child, rels, media_hashes),
                 }
             )
-            if table_title:
-                last_non_empty_text = table_title
+            last_non_empty_text = ""
         else:
             local = etree.QName(child.tag).localname
             text = extract_inline_text(child, rels, media_hashes)
@@ -891,90 +888,253 @@ def compute_inline_diff(old_text: str, new_text: str) -> list[dict[str, str]]:
     return ops
 
 
-def compute_table_diff(old_rows: list[list[str]], new_rows: list[list[str]]) -> dict[str, Any]:
-    old_keys = ["\x1f".join(r) for r in old_rows]
-    new_keys = ["\x1f".join(r) for r in new_rows]
+def parse_table_structure(
+    tbl_el: etree._Element,
+    rels: dict[str, str],
+    media_hashes: dict[str, str],
+) -> tuple[list[list[str]], list[dict[str, Any]], bool]:
+    """Parse Word table rows preserving gridSpan (colspan), vMerge (rowspan), and header metadata."""
+    plain_rows: list[list[str]] = []
+    rich_rows: list[dict[str, Any]] = []
+    active_vmerge: dict[int, dict[str, Any]] = {}
+    has_vmerge = False
+
+    for row_idx, tr in enumerate(tbl_el.findall(f"{W}tr")):
+        is_header = (row_idx == 0) or (tr.find(f"{W}trPr/{W}tblHeader") is not None)
+        plain_cells: list[str] = []
+        rich_cells: list[dict[str, Any]] = []
+        grid_col = 0
+
+        for tc in tr.findall(f"{W}tc"):
+            tc_pr = tc.find(f"{W}tcPr")
+            colspan = 1
+            if tc_pr is not None:
+                gs = tc_pr.find(f"{W}gridSpan")
+                if gs is not None:
+                    raw_val = gs.get(f"{W}val")
+                    if raw_val and raw_val.isdigit():
+                        colspan = max(1, int(raw_val))
+
+            vmerge_el = tc_pr.find(f"{W}vMerge") if tc_pr is not None else None
+            cell_paras = [
+                extract_inline_text(p, rels, media_hashes).strip()
+                for p in tc.findall(f"{W}p")
+            ]
+            cell_text = "\n".join(cp for cp in cell_paras if cp)
+
+            vmerge_continue = False
+            if vmerge_el is not None:
+                has_vmerge = True
+                vm_val = vmerge_el.get(f"{W}val", "")
+                if vm_val == "restart":
+                    cell_obj: dict[str, Any] = {
+                        "col_idx": grid_col,
+                        "colspan": colspan,
+                        "rowspan": 1,
+                        "vmerge_continue": False,
+                        "text": cell_text,
+                    }
+                    for c in range(grid_col, grid_col + colspan):
+                        active_vmerge[c] = cell_obj
+                else:
+                    vmerge_continue = True
+                    origin = active_vmerge.get(grid_col)
+                    if origin is not None:
+                        origin["rowspan"] = int(origin.get("rowspan", 1)) + 1
+                    cell_obj = {
+                        "col_idx": grid_col,
+                        "colspan": colspan,
+                        "rowspan": 1,
+                        "vmerge_continue": True,
+                        "text": cell_text,
+                    }
+            else:
+                for c in range(grid_col, grid_col + colspan):
+                    active_vmerge.pop(c, None)
+                cell_obj = {
+                    "col_idx": grid_col,
+                    "colspan": colspan,
+                    "rowspan": 1,
+                    "vmerge_continue": False,
+                    "text": cell_text,
+                }
+
+            plain_cells.append(cell_text)
+            rich_cells.append(cell_obj)
+            grid_col += colspan
+
+        plain_rows.append(plain_cells)
+        rich_rows.append({"is_header": is_header, "cells": rich_cells})
+
+    return plain_rows, rich_rows, has_vmerge
+
+
+def detect_layout_grid_table(tbl_el: etree._Element, flat_text: str, table_title: str) -> bool:
+    if "⟨IMG:" not in flat_text:
+        return False
+    borders = tbl_el.find(f"{W}tblPr/{W}tblBorders")
+    if borders is not None:
+        side_vals = [
+            child.get(f"{W}val", "")
+            for child in borders
+            if etree.QName(child.tag).localname in ("top", "bottom", "left", "right", "insideH", "insideV")
+        ]
+        if side_vals and all(v in ("none", "nil", "") for v in side_vals):
+            return True
+    if not table_title:
+        return True
+    return False
+
+
+def _rich_row_key(row_obj: dict[str, Any]) -> str:
+    return "\x1f".join(c.get("text", "") for c in row_obj.get("cells", []))
+
+
+def compute_table_diff(
+    old_rich_rows: list[dict[str, Any]],
+    new_rich_rows: list[dict[str, Any]],
+    is_layout_grid: bool = False,
+    has_vmerge: bool = False,
+) -> dict[str, Any]:
+    old_keys = [_rich_row_key(r) for r in old_rich_rows]
+    new_keys = [_rich_row_key(r) for r in new_rich_rows]
     sm = difflib.SequenceMatcher(None, old_keys, new_keys, autojunk=False)
+    all_rows: list[dict[str, Any]] = []
     changed_rows: list[dict[str, Any]] = []
+
+    def make_single_side_cells(src_cells: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for c in src_cells:
+            txt = c.get("text", "")
+            old_t = txt if kind in ("equal", "delete") else ""
+            new_t = txt if kind in ("equal", "insert") else ""
+            changed = kind != "equal"
+            ops = [{"op": "equal", "text": txt}] if kind == "equal" else compute_inline_diff(old_t, new_t)
+            out.append(
+                {
+                    "col_idx": c.get("col_idx", 0),
+                    "colspan": c.get("colspan", 1),
+                    "rowspan": c.get("rowspan", 1),
+                    "vmerge_continue": bool(c.get("vmerge_continue", False)),
+                    "old_text": old_t,
+                    "new_text": new_t,
+                    "changed": changed,
+                    "inline_ops": ops,
+                }
+            )
+        return out
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
-            continue
-        if tag == "delete":
-            for r_idx in range(i1, i2):
-                cells = [
+            for offset in range(i2 - i1):
+                o_row = old_rich_rows[i1 + offset]
+                n_row = new_rich_rows[j1 + offset]
+                all_rows.append(
                     {
-                        "col_idx": c_idx,
-                        "old_text": val,
-                        "new_text": "",
-                        "changed": True,
-                        "inline_ops": compute_inline_diff(val, ""),
+                        "row_idx": j1 + offset,
+                        "old_row_idx": i1 + offset,
+                        "new_row_idx": j1 + offset,
+                        "kind": "equal",
+                        "is_header": bool(n_row.get("is_header") or o_row.get("is_header")),
+                        "cells": make_single_side_cells(n_row.get("cells", []), "equal"),
                     }
-                    for c_idx, val in enumerate(old_rows[r_idx])
-                ]
-                changed_rows.append({"row_idx": r_idx, "kind": "delete", "cells": cells})
+                )
+        elif tag == "delete":
+            for r_idx in range(i1, i2):
+                o_row = old_rich_rows[r_idx]
+                entry = {
+                    "row_idx": r_idx,
+                    "old_row_idx": r_idx,
+                    "new_row_idx": None,
+                    "kind": "delete",
+                    "is_header": bool(o_row.get("is_header")),
+                    "cells": make_single_side_cells(o_row.get("cells", []), "delete"),
+                }
+                all_rows.append(entry)
+                changed_rows.append(entry)
         elif tag == "insert":
             for r_idx in range(j1, j2):
-                cells = [
-                    {
-                        "col_idx": c_idx,
-                        "old_text": "",
-                        "new_text": val,
-                        "changed": True,
-                        "inline_ops": compute_inline_diff("", val),
-                    }
-                    for c_idx, val in enumerate(new_rows[r_idx])
-                ]
-                changed_rows.append({"row_idx": r_idx, "kind": "insert", "cells": cells})
+                n_row = new_rich_rows[r_idx]
+                entry = {
+                    "row_idx": r_idx,
+                    "old_row_idx": None,
+                    "new_row_idx": r_idx,
+                    "kind": "insert",
+                    "is_header": bool(n_row.get("is_header")),
+                    "cells": make_single_side_cells(n_row.get("cells", []), "insert"),
+                }
+                all_rows.append(entry)
+                changed_rows.append(entry)
         elif tag == "replace":
             pair_count = min(i2 - i1, j2 - j1)
             for k in range(pair_count):
-                o_row = old_rows[i1 + k]
-                n_row = new_rows[j1 + k]
-                max_cols = max(len(o_row), len(n_row))
-                cells = []
-                for c_idx in range(max_cols):
-                    ov = o_row[c_idx] if c_idx < len(o_row) else ""
-                    nv = n_row[c_idx] if c_idx < len(n_row) else ""
+                o_row = old_rich_rows[i1 + k]
+                n_row = new_rich_rows[j1 + k]
+                o_cells = o_row.get("cells", [])
+                n_cells = n_row.get("cells", [])
+                max_len = max(len(o_cells), len(n_cells))
+                cells: list[dict[str, Any]] = []
+                for idx in range(max_len):
+                    oc = o_cells[idx] if idx < len(o_cells) else None
+                    nc = n_cells[idx] if idx < len(n_cells) else None
+                    ov = oc.get("text", "") if oc else ""
+                    nv = nc.get("text", "") if nc else ""
                     changed = ov != nv
+                    base_c = nc or oc or {}
                     cells.append(
                         {
-                            "col_idx": c_idx,
+                            "col_idx": base_c.get("col_idx", idx),
+                            "colspan": base_c.get("colspan", 1),
+                            "rowspan": base_c.get("rowspan", 1),
+                            "vmerge_continue": bool(base_c.get("vmerge_continue", False)),
                             "old_text": ov,
                             "new_text": nv,
                             "changed": changed,
                             "inline_ops": compute_inline_diff(ov, nv) if changed else [{"op": "equal", "text": ov}],
                         }
                     )
-                changed_rows.append({"row_idx": j1 + k, "kind": "modify", "cells": cells})
+                entry = {
+                    "row_idx": j1 + k,
+                    "old_row_idx": i1 + k,
+                    "new_row_idx": j1 + k,
+                    "kind": "modify",
+                    "is_header": bool(n_row.get("is_header") or o_row.get("is_header")),
+                    "cells": cells,
+                }
+                all_rows.append(entry)
+                changed_rows.append(entry)
             for r_idx in range(i1 + pair_count, i2):
-                cells = [
-                    {
-                        "col_idx": c_idx,
-                        "old_text": val,
-                        "new_text": "",
-                        "changed": True,
-                        "inline_ops": compute_inline_diff(val, ""),
-                    }
-                    for c_idx, val in enumerate(old_rows[r_idx])
-                ]
-                changed_rows.append({"row_idx": r_idx, "kind": "delete", "cells": cells})
+                o_row = old_rich_rows[r_idx]
+                entry = {
+                    "row_idx": r_idx,
+                    "old_row_idx": r_idx,
+                    "new_row_idx": None,
+                    "kind": "delete",
+                    "is_header": bool(o_row.get("is_header")),
+                    "cells": make_single_side_cells(o_row.get("cells", []), "delete"),
+                }
+                all_rows.append(entry)
+                changed_rows.append(entry)
             for r_idx in range(j1 + pair_count, j2):
-                cells = [
-                    {
-                        "col_idx": c_idx,
-                        "old_text": "",
-                        "new_text": val,
-                        "changed": True,
-                        "inline_ops": compute_inline_diff("", val),
-                    }
-                    for c_idx, val in enumerate(new_rows[r_idx])
-                ]
-                changed_rows.append({"row_idx": r_idx, "kind": "insert", "cells": cells})
+                n_row = new_rich_rows[r_idx]
+                entry = {
+                    "row_idx": r_idx,
+                    "old_row_idx": None,
+                    "new_row_idx": r_idx,
+                    "kind": "insert",
+                    "is_header": bool(n_row.get("is_header")),
+                    "cells": make_single_side_cells(n_row.get("cells", []), "insert"),
+                }
+                all_rows.append(entry)
+                changed_rows.append(entry)
 
     return {
-        "old_row_count": len(old_rows),
-        "new_row_count": len(new_rows),
+        "schema": "v2",
+        "is_layout_grid": bool(is_layout_grid),
+        "has_vmerge": bool(has_vmerge),
+        "old_row_count": len(old_rich_rows),
+        "new_row_count": len(new_rich_rows),
+        "rows": all_rows,
         "changed_rows": changed_rows,
     }
 
@@ -1036,12 +1196,37 @@ def build_raw_hunks(base_blocks: list[dict[str, Any]], cand_blocks: list[dict[st
         old_text = join_blocks_text(b_slice)
         new_text = join_blocks_text(c_slice)
         is_single_tbl = len(b_slice) == 1 and len(c_slice) == 1 and b_slice[0]["tag"] == "tbl" and c_slice[0]["tag"] == "tbl"
+        is_tbl_insert = len(b_slice) == 0 and len(c_slice) == 1 and c_slice[0]["tag"] == "tbl"
+        is_tbl_delete = len(b_slice) == 1 and len(c_slice) == 0 and b_slice[0]["tag"] == "tbl"
         table_diff = None
         table_title = ""
         if is_single_tbl:
             kind = "table_modify" if kind == "modify" else kind
-            table_diff = compute_table_diff(b_slice[0]["rows"] or [], c_slice[0]["rows"] or [])
+            table_diff = compute_table_diff(
+                b_slice[0].get("rich_rows") or [],
+                c_slice[0].get("rich_rows") or [],
+                is_layout_grid=bool(c_slice[0].get("is_layout_grid") or b_slice[0].get("is_layout_grid")),
+                has_vmerge=bool(c_slice[0].get("has_vmerge") or b_slice[0].get("has_vmerge")),
+            )
             table_title = c_slice[0]["table_title"] or b_slice[0]["table_title"]
+        elif is_tbl_insert:
+            kind = "table_insert"
+            table_diff = compute_table_diff(
+                [],
+                c_slice[0].get("rich_rows") or [],
+                is_layout_grid=bool(c_slice[0].get("is_layout_grid")),
+                has_vmerge=bool(c_slice[0].get("has_vmerge")),
+            )
+            table_title = c_slice[0]["table_title"]
+        elif is_tbl_delete:
+            kind = "table_delete"
+            table_diff = compute_table_diff(
+                b_slice[0].get("rich_rows") or [],
+                [],
+                is_layout_grid=bool(b_slice[0].get("is_layout_grid")),
+                has_vmerge=bool(b_slice[0].get("has_vmerge")),
+            )
+            table_title = b_slice[0]["table_title"]
         base_range = slice_to_body_range(base_blocks, i1, i2)
         cand_range = slice_to_body_range(cand_blocks, j1, j2)
         # Collect complexity metadata for safe revert check
@@ -1226,11 +1411,15 @@ def match_previous_hunk(raw: dict[str, Any], prev_hunks: list[dict[str, Any]], u
 
 
 def upgrade_session_math_if_needed(session: dict[str, Any], session_file: Path) -> bool:
-    """Losslessly upgrade legacy `⟨公式: ...⟩` session text to `⟨M:...⟩`/`⟨DM:...⟩` LaTeX."""
-    if session.get("math_format") == MATH_FORMAT_VERSION:
+    """Losslessly upgrade legacy session formats to latest LaTeX + rich table/image schema."""
+    if (
+        session.get("math_format") == MATH_FORMAT_VERSION
+        and session.get("render_format") == RENDER_FORMAT_VERSION
+    ):
         return False
     if int(session.get("round", 0)) < 1:
         session["math_format"] = MATH_FORMAT_VERSION
+        session["render_format"] = RENDER_FORMAT_VERSION
         if session.get("status") != "finalized":
             atomic_write_json(session_file, session)
         return True
@@ -1247,6 +1436,7 @@ def upgrade_session_math_if_needed(session: dict[str, Any], session_file: Path) 
     prev_hunks: list[dict[str, Any]] = session.get("hunks", [])
     used_raw_idxs: set[int] = set()
     refresh_fields = (
+        "kind",
         "old_text",
         "new_text",
         "inline_ops",
@@ -1281,7 +1471,18 @@ def upgrade_session_math_if_needed(session: dict[str, Any], session_file: Path) 
                 ):
                     matched_idx = idx
                     break
-        # 3. Same (kind, base_xml_hash)
+        # 3. Same (base_range, cand_range) (allows table_insert/table_delete kind upgrades)
+        if matched_idx is None:
+            for idx, raw in enumerate(raw_hunks):
+                if idx in used_raw_idxs:
+                    continue
+                if (
+                    raw.get("base_range") == ph.get("base_range")
+                    and raw.get("cand_range") == ph.get("cand_range")
+                ):
+                    matched_idx = idx
+                    break
+        # 4. Same (kind, base_xml_hash)
         if matched_idx is None:
             for idx, raw in enumerate(raw_hunks):
                 if idx in used_raw_idxs:
@@ -1297,6 +1498,7 @@ def upgrade_session_math_if_needed(session: dict[str, Any], session_file: Path) 
                     ph[field] = raw[field]
 
     session["math_format"] = MATH_FORMAT_VERSION
+    session["render_format"] = RENDER_FORMAT_VERSION
     if session.get("status") != "finalized":
         atomic_write_json(session_file, session)
     return True
@@ -1342,6 +1544,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         "status": "draft",
         "round": 0,
         "math_format": MATH_FORMAT_VERSION,
+        "render_format": RENDER_FORMAT_VERSION,
         "created_at": ts,
         "updated_at": ts,
         "round_summary": "",
@@ -1543,6 +1746,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     ts = now_iso()
     session["round"] = new_round
     session["math_format"] = MATH_FORMAT_VERSION
+    session["render_format"] = RENDER_FORMAT_VERSION
     session["updated_at"] = ts
     if args.round_summary is not None:
         session["round_summary"] = args.round_summary
@@ -1897,6 +2101,137 @@ def cmd_finalize(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_get_media(args: argparse.Namespace) -> None:
+    session_dir = Path(args.session_dir).expanduser().resolve()
+    session_file = session_dir / "session.json"
+    if not session_file.exists():
+        emit({"ok": False, "error": "SESSION_NOT_FOUND"}, exit_code=1)
+
+    target = str(args.target or "").replace("\\", "/").lstrip("/")
+    if not target.startswith("word/media/") or ".." in target.split("/"):
+        emit({"ok": False, "error": "INVALID_MEDIA_TARGET", "message": f"非法媒体路径: {args.target}"}, exit_code=1)
+
+    session = load_json(session_file)
+    side = args.side
+    if side == "base":
+        docx_path = Path(session.get("base_path", ""))
+    elif side == "candidate":
+        docx_path = Path(session.get("candidate_path", ""))
+    elif side == "prev":
+        prev_p = session_dir / "prev_candidate.docx"
+        docx_path = prev_p if prev_p.exists() else Path(session.get("base_path", ""))
+    else:
+        emit({"ok": False, "error": "INVALID_SIDE", "message": f"非法来源 side: {side}"}, exit_code=1)
+
+    if not docx_path.exists():
+        emit({"ok": False, "error": "DOCX_MISSING", "message": f"找不到文档: {docx_path}"}, exit_code=1)
+
+    with zipfile.ZipFile(docx_path, "r") as zf:
+        if target not in zf.namelist():
+            emit({"ok": False, "error": "MEDIA_NOT_FOUND", "message": f"文档中未找到图片: {target}"}, exit_code=1)
+        raw = zf.read(target)
+
+    ext = Path(target).suffix.lower()
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".svg": "image/svg+xml",
+        ".bmp": "image/bmp",
+        ".tif": "image/tiff",
+        ".tiff": "image/tiff",
+    }
+    mime = mime_map.get(ext, "application/octet-stream")
+    orig_bytes = len(raw)
+    max_b64_len = 700_000
+
+    if ext == ".svg":
+        b64 = base64.b64encode(raw).decode("ascii")
+        if len(b64) > max_b64_len:
+            emit({"ok": False, "error": "MEDIA_TOO_LARGE", "message": "SVG 图片体积过大"}, exit_code=1)
+        emit(
+            {
+                "ok": True,
+                "target": target,
+                "side": side,
+                "mime_type": mime,
+                "width": None,
+                "height": None,
+                "orig_bytes": orig_bytes,
+                "data_uri": f"data:{mime};base64,{b64}",
+            }
+        )
+
+    max_width = max(0, int(args.max_width or 960))
+    orig_w: int | None = None
+    orig_h: int | None = None
+    out_bytes = raw
+    out_mime = mime
+
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            orig_w, orig_h = im.size
+            need_convert = ext in (".bmp", ".tif", ".tiff")
+            need_resize = (max_width > 0 and orig_w > max_width) or (orig_bytes > 350_000) or need_convert
+            if need_resize:
+                cur_w = min(orig_w, max_width) if max_width > 0 else orig_w
+                for attempt in range(5):
+                    cur_h = max(1, int(round(orig_h * (cur_w / orig_w))))
+                    resized = im.resize((cur_w, cur_h), Image.Resampling.LANCZOS) if cur_w < orig_w else im.copy()
+                    # Attempt optimized PNG first for crisp academic diagrams
+                    if attempt == 0 and ext not in (".jpg", ".jpeg"):
+                        buf = io.BytesIO()
+                        resized.save(buf, format="PNG", optimize=True)
+                        cand = buf.getvalue()
+                        if len(cand) <= 320_000:
+                            out_bytes = cand
+                            out_mime = "image/png"
+                            break
+                    # Fall back to high-quality WebP (preserves alpha)
+                    buf = io.BytesIO()
+                    save_im = resized
+                    if save_im.mode not in ("RGB", "RGBA"):
+                        save_im = save_im.convert("RGBA" if "A" in save_im.getbands() else "RGB")
+                    save_im.save(buf, format="WEBP", quality=max(70, 90 - attempt * 5), method=4)
+                    cand = buf.getvalue()
+                    out_bytes = cand
+                    out_mime = "image/webp"
+                    if len(base64.b64encode(cand)) <= max_b64_len:
+                        break
+                    cur_w = max(240, int(cur_w * 0.78))
+    except ImportError:
+        if orig_bytes > 520_000:
+            emit(
+                {
+                    "ok": False,
+                    "error": "MEDIA_TOO_LARGE",
+                    "message": "图片体积过大，请安装 Pillow 以自动缩放预览",
+                },
+                exit_code=1,
+            )
+
+    b64 = base64.b64encode(out_bytes).decode("ascii")
+    if len(b64) > max_b64_len:
+        emit({"ok": False, "error": "MEDIA_TOO_LARGE", "message": "图片缩放后仍超出传输上限"}, exit_code=1)
+
+    emit(
+        {
+            "ok": True,
+            "target": target,
+            "side": side,
+            "mime_type": out_mime,
+            "width": orig_w,
+            "height": orig_h,
+            "orig_bytes": orig_bytes,
+            "data_uri": f"data:{out_mime};base64,{b64}",
+        }
+    )
+
+
 def cmd_get_session(args: argparse.Namespace) -> None:
     session_dir = Path(args.session_dir).expanduser().resolve()
     session_file = session_dir / "session.json"
@@ -1943,6 +2278,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_get = sub.add_parser("get-session")
     p_get.add_argument("--session-dir", required=True)
 
+    p_media = sub.add_parser("get-media")
+    p_media.add_argument("--session-dir", required=True)
+    p_media.add_argument("--side", required=True, choices=["base", "candidate", "prev"])
+    p_media.add_argument("--target", required=True)
+    p_media.add_argument("--max-width", type=int, default=960)
+
     return parser
 
 
@@ -1957,6 +2298,7 @@ def main() -> None:
         "apply-reverts": cmd_apply_reverts,
         "finalize": cmd_finalize,
         "get-session": cmd_get_session,
+        "get-media": cmd_get_media,
     }
     dispatch[args.command](args)
 

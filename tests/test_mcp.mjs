@@ -62,16 +62,16 @@ try {
 
   const listRes = await rpc("tools/list");
   const tools = listRes.result?.tools ?? [];
-  assert.equal(tools.length, 9, `Expected 9 tools, got ${tools.length}`);
+  assert.equal(tools.length, 10, `Expected 10 tools, got ${tools.length}`);
 
   const openTool = tools.find((t) => t.name === "open_diff_review");
   assert.ok(openTool);
-  assert.equal(openTool._meta?.ui?.resourceUri, "ui://thesis-diff/app-katex-v2.html");
+  assert.equal(openTool._meta?.ui?.resourceUri, "ui://thesis-diff/app-v3.html");
   const ep = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0];
   assert.equal(ep?.type, "aux_pane");
   assert.equal(ep?.hideFloatingComposer, true);
 
-  const readRes = await rpc("resources/read", { uri: "ui://thesis-diff/app-katex-v2.html" });
+  const readRes = await rpc("resources/read", { uri: "ui://thesis-diff/app-v3.html" });
   const content = readRes.result?.contents?.[0];
   assert.equal(content?.mimeType, "text/html;profile=mcp-app");
   assert.ok(content.text.includes("renderToString"), "Expected bundled KaTeX");
@@ -103,6 +103,13 @@ try {
     arguments: { session_dir: sessionDir, hunk_id: "H-99", status: "approved" },
   });
   assert.equal(badDec.result?.isError, true);
+
+  const mediaRes = await rpc("tools/call", {
+    name: "app_get_media",
+    arguments: { session_dir: sessionDir, side: "base", target: "word/media/image1.png" },
+  });
+  assert.ok(!mediaRes.result?.isError);
+  assert.ok(mediaRes.result?.structuredContent?.data_uri?.startsWith("data:image/png;base64,"));
 
   console.log("ALL MCP SMOKE TESTS PASSED");
 } finally {

@@ -10,6 +10,9 @@ interface InlineOp {
 
 interface TableCellDiff {
   col_idx: number;
+  colspan?: number;
+  rowspan?: number;
+  vmerge_continue?: boolean;
   old_text: string;
   new_text: string;
   changed: boolean;
@@ -18,8 +21,34 @@ interface TableCellDiff {
 
 interface TableRowDiff {
   row_idx: number;
-  kind: "modify" | "delete" | "insert";
+  old_row_idx?: number | null;
+  new_row_idx?: number | null;
+  kind: "equal" | "modify" | "delete" | "insert";
+  is_header?: boolean;
   cells: TableCellDiff[];
+}
+
+interface TableDiff {
+  schema?: string;
+  is_layout_grid?: boolean;
+  has_vmerge?: boolean;
+  old_row_count: number;
+  new_row_count: number;
+  rows?: TableRowDiff[];
+  changed_rows: TableRowDiff[];
+}
+
+interface MediaPayload {
+  ok: boolean;
+  target?: string;
+  side?: "base" | "candidate" | "prev";
+  mime_type?: string;
+  width?: number | null;
+  height?: number | null;
+  orig_bytes?: number;
+  data_uri?: string;
+  error?: string;
+  message?: string;
 }
 
 interface HistoryEntry {
@@ -38,7 +67,7 @@ interface Hunk {
   old_text: string;
   new_text: string;
   inline_ops?: InlineOp[];
-  table_diff?: { old_row_count: number; new_row_count: number; changed_rows: TableRowDiff[] } | null;
+  table_diff?: TableDiff | null;
   context_before?: string;
   context_after?: string;
   status: HunkStatus;
@@ -89,6 +118,8 @@ const KIND_LABELS: Record<string, string> = {
   insert: "新增段落",
   delete: "删除段落",
   table_modify: "表格修改",
+  table_insert: "新增表格",
+  table_delete: "删除表格",
   format_or_media: "格式/媒体",
 };
 
@@ -100,7 +131,7 @@ const FILTER_OPTIONS: Array<{ key: "all" | HunkStatus; label: string }> = [
   { key: "reverted", label: "已放弃" },
 ];
 
-const app = new App({ name: "thesis-diff-review", version: "1.1.0" });
+const app = new App({ name: "thesis-diff-review", version: "1.2.0" });
 
 let currentSession: SessionPayload | null = null;
 let recentSessions: SessionSummary[] = [];
@@ -109,6 +140,11 @@ let viewMode: "unified" | "split" = "unified";
 let baselineMode: "original" | "prev" = "original";
 let focusedIndex = 0;
 const saveTimers = new Map<string, number>();
+const expandedTables = new Set<string>();
+const mediaCache = new Map<string, Promise<MediaPayload>>();
+let activeMediaFetches = 0;
+const mediaQueue: Array<() => void> = [];
+const MAX_MEDIA_CONCURRENCY = 4;
 
 // DOM refs
 const sessionTitleEl = document.getElementById("session-title")!;
@@ -129,6 +165,10 @@ const btnBatchApprove = document.getElementById("btn-batch-approve") as HTMLButt
 const saveIndicatorEl = document.getElementById("save-indicator")!;
 const btnPrimarySubmit = document.getElementById("btn-primary-submit") as HTMLButtonElement;
 const toastEl = document.getElementById("toast")!;
+const lightboxEl = document.getElementById("lightbox")!;
+const lightboxImgEl = document.getElementById("lightbox-img") as HTMLImageElement;
+const lightboxCaptionEl = document.getElementById("lightbox-caption")!;
+const lightboxCloseBtn = document.getElementById("lightbox-close") as HTMLButtonElement;
 
 let toastTimer: number | null = null;
 
@@ -201,8 +241,183 @@ function createMathElement(tex: string, displayMode: boolean): HTMLElement {
   return el;
 }
 
-function appendRichText(container: HTMLElement, text: string) {
-  const regex = /(⟨DM:[^⟩]*⟩|⟨M:[^⟩]*⟩|⟨公式:[^⟩]*⟩|⟨公式⟩|⟨图:[^⟩]*⟩)/g;
+function enqueueMediaFetch(
+  sessionDir: string,
+  side: "base" | "candidate" | "prev",
+  target: string,
+  maxWidth: number
+): Promise<MediaPayload> {
+  const key = `${sessionDir}|${side}|${target}|${maxWidth}`;
+  const cached = mediaCache.get(key);
+  if (cached) return cached;
+
+  const task = new Promise<MediaPayload>((resolve) => {
+    const start = () => {
+      activeMediaFetches++;
+      app
+        .callServerTool({
+          name: "app_get_media",
+          arguments: {
+            session_dir: sessionDir,
+            side,
+            target,
+            max_width: maxWidth,
+          },
+        })
+        .then((res) => {
+          const sc = res.structuredContent as unknown as MediaPayload | undefined;
+          if (!res.isError && sc?.ok && sc.data_uri) {
+            resolve(sc);
+          } else {
+            resolve({
+              ok: false,
+              message: sc?.message || sc?.error || "图片加载失败",
+            });
+          }
+        })
+        .catch((err) => {
+          resolve({
+            ok: false,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        })
+        .finally(() => {
+          activeMediaFetches--;
+          const next = mediaQueue.shift();
+          if (next) next();
+        });
+    };
+
+    if (activeMediaFetches < MAX_MEDIA_CONCURRENCY) {
+      start();
+    } else {
+      mediaQueue.push(start);
+    }
+  });
+
+  mediaCache.set(key, task);
+  return task;
+}
+
+function openLightbox(target: string, side: "base" | "candidate" | "prev", fallbackUri?: string) {
+  const baseName = target.split("/").pop() || target;
+  const sideLabel = side === "base" ? "修改前" : side === "prev" ? "上一轮" : "候选稿";
+  lightboxCaptionEl.textContent = `${sideLabel} · ${baseName}`;
+  if (fallbackUri) {
+    lightboxImgEl.src = fallbackUri;
+  } else {
+    lightboxImgEl.removeAttribute("src");
+  }
+  lightboxEl.classList.remove("hidden");
+
+  const sessionDir = currentSession?.session_dir;
+  if (!sessionDir) return;
+  void enqueueMediaFetch(sessionDir, side, target, 2000).then((payload) => {
+    if (!lightboxEl.classList.contains("hidden") && payload.ok && payload.data_uri) {
+      lightboxImgEl.src = payload.data_uri;
+      if (payload.width && payload.height) {
+        lightboxCaptionEl.textContent = `${sideLabel} · ${baseName}（${payload.width}×${payload.height}）`;
+      }
+    }
+  });
+}
+
+function closeLightbox() {
+  lightboxEl.classList.add("hidden");
+  lightboxImgEl.removeAttribute("src");
+}
+
+function parseImgToken(token: string): { target: string; hash: string } | null {
+  if (!token.startsWith("⟨IMG:") || !token.endsWith("⟩")) return null;
+  const inner = token.slice(5, -1).trim();
+  const hashIdx = inner.lastIndexOf("#");
+  if (hashIdx > 0) {
+    return { target: inner.slice(0, hashIdx), hash: inner.slice(hashIdx + 1) };
+  }
+  return { target: inner, hash: "" };
+}
+
+function extractSingleImgToken(text: string): { target: string; hash: string } | null {
+  const trimmed = text.trim();
+  const m = trimmed.match(/^(⟨IMG:[^⟩]+⟩)$/);
+  if (!m) return null;
+  return parseImgToken(m[1]);
+}
+
+function createMediaElement(
+  target: string,
+  hash: string,
+  side: "base" | "candidate" | "prev",
+  role: "equal" | "delete" | "insert" = "equal"
+): HTMLElement {
+  const card = document.createElement("figure");
+  card.className = `media-card role-${role}`;
+
+  const header = document.createElement("figcaption");
+  header.className = "media-header";
+  const badge = document.createElement("span");
+  badge.className = `media-role-badge role-${role}`;
+  badge.textContent = role === "delete" ? "旧图" : role === "insert" ? "新图" : "插图";
+  const nameSpan = document.createElement("span");
+  nameSpan.className = "media-name";
+  const baseName = target.split("/").pop() || target;
+  nameSpan.textContent = hash ? `${baseName} #${hash}` : baseName;
+  const dimSpan = document.createElement("span");
+  dimSpan.className = "media-dims";
+  dimSpan.textContent = "加载中…";
+
+  header.appendChild(badge);
+  header.appendChild(nameSpan);
+  header.appendChild(dimSpan);
+
+  const stage = document.createElement("div");
+  stage.className = "media-stage";
+  const placeholder = document.createElement("div");
+  placeholder.className = "media-placeholder";
+  placeholder.textContent = "正在加载图片…";
+  stage.appendChild(placeholder);
+
+  card.appendChild(header);
+  card.appendChild(stage);
+
+  const sessionDir = currentSession?.session_dir;
+  if (!sessionDir) {
+    dimSpan.textContent = "";
+    placeholder.textContent = "暂无会话，无法读取图片";
+    return card;
+  }
+
+  void enqueueMediaFetch(sessionDir, side, target, 960).then((payload) => {
+    if (!payload.ok || !payload.data_uri) {
+      dimSpan.textContent = "加载失败";
+      placeholder.textContent = payload.message || "图片读取失败";
+      return;
+    }
+    const img = document.createElement("img");
+    img.className = "media-img";
+    img.alt = baseName;
+    img.src = payload.data_uri;
+    img.title = "点击放大查看";
+    img.addEventListener("click", () => openLightbox(target, side, payload.data_uri));
+    stage.innerHTML = "";
+    stage.appendChild(img);
+    if (payload.width && payload.height) {
+      dimSpan.textContent = `${payload.width}×${payload.height}`;
+    } else {
+      dimSpan.textContent = "";
+    }
+  });
+
+  return card;
+}
+
+function appendRichText(
+  container: HTMLElement,
+  text: string,
+  side: "base" | "candidate" | "prev" = "candidate",
+  mediaRole: "equal" | "delete" | "insert" = "equal"
+) {
+  const regex = /(⟨DM:[^⟩]*⟩|⟨M:[^⟩]*⟩|⟨IMG:[^⟩]+⟩|⟨公式:[^⟩]*⟩|⟨公式⟩|⟨图:[^⟩]*⟩)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
@@ -214,6 +429,16 @@ function appendRichText(container: HTMLElement, text: string) {
       container.appendChild(createMathElement(token.slice(4, -1).trim(), true));
     } else if (token.startsWith("⟨M:") && token.endsWith("⟩")) {
       container.appendChild(createMathElement(token.slice(3, -1).trim(), false));
+    } else if (token.startsWith("⟨IMG:") && token.endsWith("⟩")) {
+      const parsed = parseImgToken(token);
+      if (parsed) {
+        container.appendChild(createMediaElement(parsed.target, parsed.hash, side, mediaRole));
+      } else {
+        const pill = document.createElement("span");
+        pill.className = "media-pill";
+        pill.textContent = token;
+        container.appendChild(pill);
+      }
     } else if (token.startsWith("⟨公式:") && token.endsWith("⟩")) {
       const raw = token.slice(4, -1).trim();
       container.appendChild(createMathElement(legacyFormulaToLatex(raw), false));
@@ -235,88 +460,295 @@ function appendRichText(container: HTMLElement, text: string) {
   }
 }
 
-function renderInlineOps(ops: InlineOp[], mode: "unified" | "old" | "new"): DocumentFragment {
+function renderInlineOps(
+  ops: InlineOp[],
+  mode: "unified" | "old" | "new",
+  delSide: "base" | "prev" = "base"
+): DocumentFragment {
   const frag = document.createDocumentFragment();
-  for (const op of ops) {
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
     if (mode === "old" && op.op === "insert") continue;
     if (mode === "new" && op.op === "delete") continue;
+
+    // Pair adjacent image delete + insert side-by-side in unified view
+    if (mode === "unified" && op.op === "delete") {
+      const oldImg = extractSingleImgToken(op.text);
+      if (oldImg) {
+        let j = i + 1;
+        while (j < ops.length && ops[j].op === "equal" && !ops[j].text.trim()) {
+          j++;
+        }
+        const nextOp = j < ops.length ? ops[j] : null;
+        const newImg = nextOp && nextOp.op === "insert" ? extractSingleImgToken(nextOp.text) : null;
+        if (newImg) {
+          const pair = document.createElement("div");
+          pair.className = "media-diff-pair";
+          pair.appendChild(createMediaElement(oldImg.target, oldImg.hash, delSide, "delete"));
+          pair.appendChild(createMediaElement(newImg.target, newImg.hash, "candidate", "insert"));
+          frag.appendChild(pair);
+          i = j;
+          continue;
+        }
+      }
+    }
+
     if (op.op === "equal") {
       const span = document.createElement("span");
-      appendRichText(span, op.text);
+      appendRichText(span, op.text, mode === "old" ? delSide : "candidate", "equal");
       frag.appendChild(span);
     } else if (op.op === "delete") {
-      const del = document.createElement("del");
-      del.className = "op-del";
-      appendRichText(del, op.text);
-      frag.appendChild(del);
+      const singleImg = extractSingleImgToken(op.text);
+      if (singleImg) {
+        frag.appendChild(createMediaElement(singleImg.target, singleImg.hash, delSide, "delete"));
+      } else {
+        const del = document.createElement("del");
+        del.className = "op-del";
+        appendRichText(del, op.text, delSide, "delete");
+        frag.appendChild(del);
+      }
     } else if (op.op === "insert") {
-      const ins = document.createElement("ins");
-      ins.className = "op-ins";
-      appendRichText(ins, op.text);
-      frag.appendChild(ins);
+      const singleImg = extractSingleImgToken(op.text);
+      if (singleImg) {
+        frag.appendChild(createMediaElement(singleImg.target, singleImg.hash, "candidate", "insert"));
+      } else {
+        const ins = document.createElement("ins");
+        ins.className = "op-ins";
+        appendRichText(ins, op.text, "candidate", "insert");
+        frag.appendChild(ins);
+      }
     }
   }
   return frag;
 }
 
-function renderDiffBody(h: Hunk): HTMLElement {
+function computeVisibleRowIndices(rows: TableRowDiff[], hasVmerge: boolean, hunkId: string): Set<number> {
+  const all = new Set(rows.map((_, i) => i));
+  if (hasVmerge || rows.length <= 10 || expandedTables.has(hunkId)) {
+    return all;
+  }
+  const keep = new Set<number>();
+  rows.forEach((row, i) => {
+    if (row.is_header || i === 0) keep.add(i);
+    if (row.kind !== "equal") {
+      keep.add(i);
+      if (i - 1 >= 0) keep.add(i - 1);
+      if (i + 1 < rows.length) keep.add(i + 1);
+    }
+  });
+  return keep;
+}
+
+function buildHtmlTable(
+  td: TableDiff,
+  hunkId: string,
+  sideMode: "unified" | "old" | "new"
+): HTMLElement {
+  const tableWrap = document.createElement("div");
+  tableWrap.className = "diff-table-wrap";
+  const table = document.createElement("table");
+  table.className = td.is_layout_grid ? "layout-grid-table" : "academic-table";
+
+  const rows = td.rows ?? td.changed_rows ?? [];
+  const filteredRows = rows.filter((row) => {
+    if (sideMode === "old" && row.kind === "insert") return false;
+    if (sideMode === "new" && row.kind === "delete") return false;
+    return true;
+  });
+  const keepSet = computeVisibleRowIndices(filteredRows, Boolean(td.has_vmerge), hunkId);
+  const maxColSpan = Math.max(
+    1,
+    ...filteredRows.map((r) => r.cells.reduce((acc, c) => acc + (c.vmerge_continue ? 0 : c.colspan ?? 1), 0))
+  );
+
+  const theadRows: TableRowDiff[] = [];
+  const bodyEntries: Array<{ row: TableRowDiff; idx: number }> = [];
+  filteredRows.forEach((row, idx) => {
+    if (!td.is_layout_grid && row.is_header && idx === 0) {
+      theadRows.push(row);
+    } else {
+      bodyEntries.push({ row, idx });
+    }
+  });
+
+  function renderCellContent(el: HTMLTableCellElement, cell: TableCellDiff, rowKind: TableRowDiff["kind"]) {
+    if (cell.colspan && cell.colspan > 1) el.colSpan = cell.colspan;
+    if (cell.rowspan && cell.rowspan > 1) el.rowSpan = cell.rowspan;
+
+    if (rowKind === "equal") {
+      appendRichText(el, sideMode === "old" ? cell.old_text : cell.new_text, sideMode === "old" ? "base" : "candidate", "equal");
+      return;
+    }
+    if (rowKind === "insert") {
+      if (sideMode === "old") return;
+      appendRichText(el, cell.new_text, "candidate", "insert");
+      return;
+    }
+    if (rowKind === "delete") {
+      if (sideMode === "new") return;
+      if (sideMode === "unified") {
+        const del = document.createElement("del");
+        del.className = "op-del";
+        appendRichText(del, cell.old_text, "base", "delete");
+        el.appendChild(del);
+      } else {
+        appendRichText(el, cell.old_text, "base", "delete");
+      }
+      return;
+    }
+    if (cell.changed) {
+      el.classList.add("cell-changed");
+      el.appendChild(renderInlineOps(cell.inline_ops, sideMode, "base"));
+    } else {
+      appendRichText(el, sideMode === "old" ? cell.old_text : cell.new_text, sideMode === "old" ? "base" : "candidate", "equal");
+    }
+  }
+
+  if (theadRows.length > 0) {
+    const thead = document.createElement("thead");
+    for (const row of theadRows) {
+      const tr = document.createElement("tr");
+      if (row.kind !== "equal") tr.className = `row-${row.kind}`;
+      for (const cell of row.cells) {
+        if (cell.vmerge_continue) continue;
+        const th = document.createElement("th");
+        renderCellContent(th, cell, row.kind);
+        tr.appendChild(th);
+      }
+      thead.appendChild(tr);
+    }
+    table.appendChild(thead);
+  }
+
+  const tbody = document.createElement("tbody");
+  let hiddenCount = 0;
+  const flushHidden = () => {
+    if (hiddenCount <= 0) return;
+    const tr = document.createElement("tr");
+    tr.className = "fold-row";
+    const cell = document.createElement("td");
+    cell.colSpan = maxColSpan;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fold-btn";
+    btn.textContent = `⋯ 展开省略的 ${hiddenCount} 行 ⋯`;
+    btn.addEventListener("click", () => {
+      expandedTables.add(hunkId);
+      render();
+    });
+    cell.appendChild(btn);
+    tr.appendChild(cell);
+    tbody.appendChild(tr);
+    hiddenCount = 0;
+  };
+
+  for (const { row, idx } of bodyEntries) {
+    if (!keepSet.has(idx)) {
+      hiddenCount++;
+      continue;
+    }
+    flushHidden();
+    const tr = document.createElement("tr");
+    if (row.kind !== "equal") tr.className = `row-${row.kind}`;
+    for (const cell of row.cells) {
+      if (cell.vmerge_continue) continue;
+      const el = document.createElement(row.is_header && !td.is_layout_grid ? "th" : "td");
+      renderCellContent(el, cell, row.kind);
+      tr.appendChild(el);
+    }
+    tbody.appendChild(tr);
+  }
+  flushHidden();
+  table.appendChild(tbody);
+  tableWrap.appendChild(table);
+  return tableWrap;
+}
+
+function renderTableDiff(h: Hunk, td: TableDiff): HTMLElement {
   const wrap = document.createElement("div");
   wrap.className = "diff-body";
 
-  if (h.table_diff && h.table_diff.changed_rows && h.table_diff.changed_rows.length > 0 && baselineMode === "original") {
-    if (h.table_title) {
-      const cap = document.createElement("div");
-      cap.style.fontWeight = "600";
-      cap.style.marginBottom = "6px";
-      cap.textContent = h.table_title;
-      wrap.appendChild(cap);
-    }
-    const tableWrap = document.createElement("div");
-    tableWrap.className = "diff-table-wrap";
-    const table = document.createElement("table");
-    table.className = "diff-table";
-    const thead = document.createElement("thead");
-    const hr = document.createElement("tr");
-    for (const label of ["行号", "变更类型", "单元格对比"]) {
-      const th = document.createElement("th");
-      th.textContent = label;
-      hr.appendChild(th);
-    }
-    thead.appendChild(hr);
-    table.appendChild(thead);
+  const rows = td.rows ?? td.changed_rows ?? [];
+  const changedCount = td.changed_rows?.length ?? rows.filter((r) => r.kind !== "equal").length;
+  const bar = document.createElement("div");
+  bar.className = "table-meta-bar";
+  const left = document.createElement("div");
+  left.className = "table-meta-left";
+  if (h.table_title) {
+    const cap = document.createElement("span");
+    cap.className = "table-caption";
+    cap.textContent = h.table_title;
+    left.appendChild(cap);
+  }
+  const stats = document.createElement("span");
+  stats.className = "table-stats";
+  stats.textContent = td.is_layout_grid
+    ? `子图网格 · 共 ${rows.length} 行`
+    : `共 ${rows.length} 行，变更 ${changedCount} 行`;
+  left.appendChild(stats);
+  bar.appendChild(left);
 
-    const tbody = document.createElement("tbody");
-    for (const row of h.table_diff.changed_rows) {
-      const tr = document.createElement("tr");
-      tr.className = `row-${row.kind}`;
-      const tdIdx = document.createElement("td");
-      tdIdx.textContent = String(row.row_idx + 1);
-      tr.appendChild(tdIdx);
+  if (!td.has_vmerge && rows.length > 10) {
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "fold-toggle-btn";
+    const isExpanded = expandedTables.has(h.id);
+    toggleBtn.textContent = isExpanded ? "仅看变更行" : "展开全部行";
+    toggleBtn.addEventListener("click", () => {
+      if (isExpanded) expandedTables.delete(h.id);
+      else expandedTables.add(h.id);
+      render();
+    });
+    bar.appendChild(toggleBtn);
+  }
+  wrap.appendChild(bar);
 
-      const tdKind = document.createElement("td");
-      tdKind.textContent = row.kind === "modify" ? "修改" : row.kind === "insert" ? "新增" : "删除";
-      tr.appendChild(tdKind);
+  if (viewMode === "split" && h.kind === "table_modify") {
+    const grid = document.createElement("div");
+    grid.className = "table-split-grid";
 
-      const tdCells = document.createElement("td");
-      for (const cell of row.cells) {
-        if (!cell.changed && row.kind === "modify") continue;
-        const line = document.createElement("div");
-        const prefix = document.createElement("strong");
-        prefix.textContent = `列 ${cell.col_idx + 1}：`;
-        line.appendChild(prefix);
-        line.appendChild(renderInlineOps(cell.inline_ops, "unified"));
-        tdCells.appendChild(line);
-      }
-      tr.appendChild(tdCells);
-      tbody.appendChild(tr);
+    const oldBox = document.createElement("div");
+    oldBox.className = "table-split-pane";
+    const oldLbl = document.createElement("span");
+    oldLbl.className = "split-label";
+    oldLbl.textContent = "原文表格（base.docx）";
+    oldBox.appendChild(oldLbl);
+    oldBox.appendChild(buildHtmlTable(td, h.id, "old"));
+
+    const newBox = document.createElement("div");
+    newBox.className = "table-split-pane";
+    const newLbl = document.createElement("span");
+    newLbl.className = "split-label";
+    newLbl.textContent = "候选稿表格（candidate.docx）";
+    newBox.appendChild(newLbl);
+    newBox.appendChild(buildHtmlTable(td, h.id, "new"));
+
+    grid.appendChild(oldBox);
+    grid.appendChild(newBox);
+    wrap.appendChild(grid);
+  } else {
+    const mode = h.kind === "table_insert" ? "new" : h.kind === "table_delete" ? "old" : "unified";
+    wrap.appendChild(buildHtmlTable(td, h.id, mode));
+  }
+  return wrap;
+}
+
+function renderDiffBody(h: Hunk): HTMLElement {
+  if (h.table_diff && baselineMode === "original") {
+    const td = h.table_diff;
+    if (td.schema === "v2" && td.rows && td.rows.length > 0) {
+      return renderTableDiff(h, td);
     }
-    table.appendChild(tbody);
-    tableWrap.appendChild(table);
-    wrap.appendChild(tableWrap);
-    return wrap;
+    if (td.changed_rows && td.changed_rows.length > 0) {
+      return renderTableDiff(h, { ...td, rows: td.changed_rows });
+    }
   }
 
+  const wrap = document.createElement("div");
+  wrap.className = "diff-body";
+
   const usePrev = baselineMode === "prev" && h.round_inline_ops && h.round_inline_ops.length > 0;
+  const delSide: "base" | "prev" = usePrev ? "prev" : "base";
   const ops = usePrev
     ? h.round_inline_ops!
     : h.inline_ops && h.inline_ops.length > 0
@@ -336,7 +768,7 @@ function renderDiffBody(h: Hunk): HTMLElement {
     oldLabel.className = "split-label";
     oldLabel.textContent = usePrev ? "上一轮内容" : "原文（base.docx）";
     oldPane.appendChild(oldLabel);
-    oldPane.appendChild(renderInlineOps(ops, "old"));
+    oldPane.appendChild(renderInlineOps(ops, "old", delSide));
 
     const newPane = document.createElement("div");
     newPane.className = "split-pane split-new";
@@ -344,7 +776,7 @@ function renderDiffBody(h: Hunk): HTMLElement {
     newLabel.className = "split-label";
     newLabel.textContent = "候选稿（candidate.docx）";
     newPane.appendChild(newLabel);
-    newPane.appendChild(renderInlineOps(ops, "new"));
+    newPane.appendChild(renderInlineOps(ops, "new", delSide));
 
     grid.appendChild(oldPane);
     grid.appendChild(newPane);
@@ -352,7 +784,7 @@ function renderDiffBody(h: Hunk): HTMLElement {
   } else {
     const div = document.createElement("div");
     div.className = "diff-unified";
-    div.appendChild(renderInlineOps(ops, "unified"));
+    div.appendChild(renderInlineOps(ops, "unified", delSide));
     wrap.appendChild(div);
   }
   return wrap;
@@ -876,8 +1308,14 @@ sessionSelectEl.addEventListener("change", () => {
 
 btnBatchApprove.addEventListener("click", () => void handleBatchApprove());
 btnPrimarySubmit.addEventListener("click", () => void handlePrimarySubmit());
+lightboxCloseBtn.addEventListener("click", closeLightbox);
+lightboxEl.querySelector(".lightbox-backdrop")?.addEventListener("click", closeLightbox);
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !lightboxEl.classList.contains("hidden")) {
+    closeLightbox();
+    return;
+  }
   const target = e.target as HTMLElement | null;
   if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
   const visible = getVisibleHunks();
