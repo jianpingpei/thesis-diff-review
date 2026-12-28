@@ -1,12 +1,23 @@
 # Thesis Diff Review
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Antigravity MCP App](https://img.shields.io/badge/Antigravity-MCP%20App-6f42c1.svg)](https://github.com/jianpingpei/thesis-diff-review)
+[![Codex MCP Plugin](https://img.shields.io/badge/Codex-MCP%20Plugin-24292f.svg)](#codex-预编译包)
+[![Antigravity MCP App](https://img.shields.io/badge/Antigravity-MCP%20App-6f42c1.svg)](#antigravity-预编译包)
 [![KaTeX Offline](https://img.shields.io/badge/KaTeX-Offline%20Bundled-2ea44f.svg)](https://katex.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Review DOCX thesis and paper revisions in **Codex** or **Antigravity**. Compare text, Word equations, tables and figures, leave comments, and approve or revert individual changes before saving the final document.
 
-在 Codex 或 Antigravity 中逐条审阅 Word 论文修改。面板用红色和绿色标示删改，支持离线公式渲染、表格单元格对比和插图预览。已通过的段落在下一轮受到保护，定稿时先备份再写回。
+在 **Codex** 或 **Antigravity** 中逐条审阅 Word 论文修改。按章节对照正文、公式、表格和插图，写下批注，再决定通过、退回修改或放弃。已通过的段落在下一轮受到保护，定稿时先备份再写回。
+
+| 平台 | 在哪里审阅 | 下载 | 安装说明 |
+| --- | --- | --- | --- |
+| Codex | 内置浏览器或本机浏览器 | [Codex ZIP][codex-zip] | [安装 Codex 插件](#codex-预编译包) |
+| Antigravity | 桌面端侧边栏 | [Antigravity ZIP][antigravity-zip] | [安装 Antigravity 插件](#antigravity-预编译包) |
+
+[v1.3.0 发布说明](https://github.com/jianpingpei/thesis-diff-review/releases/tag/v1.3.0) · [SHA-256 校验文件](https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.3.0/SHA256SUMS.txt)
+
+[codex-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.3.0/thesis-diff-review-codex-v1.3.0.zip
+[antigravity-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.3.0/thesis-diff-review-v1.3.0.zip
 
 <p align="center">
   <img src="assets/preview.png" alt="Thesis Diff Review 面板，显示修改目录、段落差异、公式和表格" width="1100" />
@@ -51,7 +62,7 @@ Review DOCX thesis and paper revisions in **Codex** or **Antigravity**. Compare 
 
 ### Codex 预编译包
 
-从 [Releases](https://github.com/jianpingpei/thesis-diff-review/releases) 下载 `thesis-diff-review-codex-v1.3.0.zip`，解压到固定目录。进入包含 `.agents` 和 `dist` 的目录，确保本机已安装 Node.js 和 Python，再运行以下命令。
+下载 [Codex 预编译包][codex-zip]，解压到固定目录。进入包含 `.agents` 和 `dist` 的目录，运行以下命令。安装后请保留该目录，Codex 将它用作本地插件市场。
 
 ```sh
 python -m pip install -r requirements.txt
@@ -73,22 +84,24 @@ codex plugin add thesis-diff-review@thesis-tools
 codex mcp get review
 ```
 
-在新的 Codex 对话中输入「请修改指定段落，打开论文 Diff 面板让我逐条审阅」。已打开的对话若尚未加载插件，重启 Codex 后再试。
+### Codex 使用说明
+
+打开新的 Codex 对话，输入「请润色论文摘要，打开 Diff 面板让我逐条审阅」。在浏览器面板审完后，点击「复制返工指令给 Codex」或「复制定稿指令给 Codex」，粘贴回当前对话并发送。若新对话未加载插件，重启 Codex 后再试。
 
 - `open_diff_review` 返回 `review_url`。可用 Codex 内置浏览器或本机浏览器打开。支持原生 MCP Apps 的宿主也可直接加载同一面板。
 - 本机链接只绑定当前会话和轮次。重新打开该会话、执行回退、完成定稿或退出 MCP 进程时旧链接失效，最长有效期为 12 小时。可用 `sync: false` 重新查看。页面只能读取本轮内容和图片、保存审阅决定或批量通过待审项。写回正式稿需由 Codex 调用定稿工具。
 - Codex 在 `$CODEX_HOME/thesis-diff-review/` 下记录最近会话，默认位于 `~/.codex/thesis-diff-review/`。审阅文件仍在文档所在项目的 `修订稿/.review_sessions/` 或 `.review_sessions/`。要查看 Antigravity 的历史会话，请指定原有的会话目录。
-- 安装源是当前仓库的 `dist/thesis-diff-review/`，保留本地源码目录。更新时重新运行 `npm run build:codex` 和 `codex plugin add thesis-diff-review@thesis-tools`。
+- 从源码安装时，请保留本地仓库。更新源码后重新运行 `npm run build:codex` 和 `codex plugin add thesis-diff-review@thesis-tools`。
 
 ### Antigravity 预编译包
 
-1. 前往 [Releases](https://github.com/jianpingpei/thesis-diff-review/releases) 下载 `thesis-diff-review-v1.3.0.zip`。
-2. 解压至 Antigravity 全局插件目录：
-   - Windows: `%USERPROFILE%\.gemini\config\plugins\thesis-diff-review\`
-   - macOS / Linux: `~/.gemini/config/plugins/thesis-diff-review/`
-3. 安装 Python 依赖：
+1. 下载 [Antigravity 预编译包][antigravity-zip]。
+2. 将压缩包中的 `thesis-diff-review` 文件夹放入对应平台的插件目录。
+   - Windows 使用 `%USERPROFILE%\.gemini\config\plugins\`
+   - macOS 和 Linux 使用 `~/.gemini/config/plugins/`
+3. 进入包含 `plugin.json` 的 `thesis-diff-review` 文件夹，安装 Python 依赖。
    ```bash
-   pip install lxml Pillow
+   python -m pip install -r requirements.txt
    ```
 4. 在 Antigravity 插件管理页确认 **Thesis Diff Review** 已启用即可使用。
 
@@ -171,9 +184,10 @@ thesis-diff-review/
 ```bash
 npm run typecheck    # TypeScript 类型检查
 npm run build        # 构建 dist/server.cjs 与 dist/app.html
+npm run build:codex  # 同时生成 dist/thesis-diff-review/ 供 Codex 安装
 npm run test:engine  # 运行自包含 DOCX Diff / 公式 / 锁校验 / 回退测试
 npm run test:mcp     # 运行 MCP stdio JSON-RPC 冒烟测试
-npm test             # 串行执行以上全部检查
+npm test             # 依次运行类型检查、通用构建、引擎测试和两端 MCP 测试
 ```
 
 ---
