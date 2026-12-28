@@ -69,13 +69,14 @@ try {
 
   const openTool = tools.find((t) => t.name === "open_diff_review");
   assert.ok(openTool);
-  assert.equal(openTool._meta?.ui?.resourceUri, "ui://thesis-diff/app-v3.html");
+  const uri = openTool._meta?.ui?.resourceUri;
+  assert.equal(uri, "ui://thesis-diff/app-v4.html");
   assert.equal(openTool._meta?.["openai/ui"]?.entrypoints[0].type, "thread");
   const ep = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0];
   assert.equal(ep?.type, "aux_pane");
   assert.equal(ep?.hideFloatingComposer, true);
 
-  const readRes = await rpc("resources/read", { uri: "ui://thesis-diff/app-v3.html" });
+  const readRes = await rpc("resources/read", { uri });
   const content = readRes.result?.contents?.[0];
   assert.equal(content?.mimeType, "text/html;profile=mcp-app");
   assert.equal(content._meta?.["openai/ui"]?.preferredDisplayMode, "fullscreen");

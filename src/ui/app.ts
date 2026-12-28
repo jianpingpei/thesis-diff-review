@@ -131,7 +131,7 @@ const FILTER_OPTIONS: Array<{ key: "all" | HunkStatus; label: string }> = [
   { key: "reverted", label: "已放弃" },
 ];
 
-const app = new App({ name: "thesis-diff-review", version: "1.2.0" });
+const app = new App({ name: "thesis-diff-review", version: "1.3.0" });
 const localPanel = location.hostname === "127.0.0.1" && /^#[a-f0-9]{48}$/.test(location.hash);
 const reviewToken = location.hash.slice(1);
 if (localPanel) window.addEventListener("hashchange", () => location.reload());
@@ -150,9 +150,8 @@ const callPanel: App["callServerTool"] = async (params) => {
 let currentSession: SessionPayload | null = null;
 let recentSessions: SessionSummary[] = [];
 let activeFilter: "all" | HunkStatus = "all";
-let viewMode: "unified" | "split" = "unified";
+let viewMode: "unified" | "split" | "clean" = "unified";
 let baselineMode: "original" | "prev" = "original";
-let focusedIndex = 0;
 const saveTimers = new Map<string, number>();
 const saving = new Set<Promise<void>>();
 const failedSaves = new Set<string>();
@@ -168,8 +167,11 @@ const roundBadgeEl = document.getElementById("round-badge")!;
 const statusBadgeEl = document.getElementById("session-status-badge")!;
 const sessionSelectEl = document.getElementById("session-select") as HTMLSelectElement;
 const roundSummaryEl = document.getElementById("round-summary")!;
+const summaryToggle = document.getElementById("toggle-summary")!;
 const filterPillsEl = document.getElementById("filter-pills")!;
+const filterMenu = document.getElementById("filter-menu") as HTMLSelectElement;
 const btnViewUnified = document.getElementById("btn-view-unified")!;
+const btnViewClean = document.getElementById("btn-view-clean")!;
 const btnViewSplit = document.getElementById("btn-view-split")!;
 const baselineToggleEl = document.getElementById("baseline-toggle")!;
 const btnBaseOriginal = document.getElementById("btn-base-original")!;
@@ -197,6 +199,7 @@ function showToast(msg: string) {
 
 function setSaveStatus(text: string) {
   saveIndicatorEl.textContent = text;
+  saveIndicatorEl.classList.toggle("save-error", failedSaves.size > 0);
 }
 
 function computeCounts(hunks: Hunk[]) {
@@ -212,7 +215,7 @@ function computeCounts(hunks: Hunk[]) {
 function getVisibleHunks(): Hunk[] {
   const hunks = currentSession?.hunks ?? [];
   if (activeFilter === "all") return hunks;
-  return hunks.filter((h) => h.status === activeFilter);
+  return hunks.filter((h) => h.status === activeFilter || h.id === editingId);
 }
 
 const LEGACY_MATH_REPLACEMENTS: Array<[string, string]> = [
@@ -590,6 +593,10 @@ function buildHtmlTable(
     if (cell.colspan && cell.colspan > 1) el.colSpan = cell.colspan;
     if (cell.rowspan && cell.rowspan > 1) el.rowSpan = cell.rowspan;
 
+    if (viewMode === "clean") {
+      appendRichText(el, cell.new_text);
+      return;
+    }
     if (rowKind === "equal") {
       appendRichText(el, sideMode === "old" ? cell.old_text : cell.new_text, sideMode === "old" ? "base" : "candidate", "equal");
       return;
@@ -649,7 +656,8 @@ function buildHtmlTable(
     btn.textContent = `⋯ 展开省略的 ${hiddenCount} 行 ⋯`;
     btn.addEventListener("click", () => {
       expandedTables.add(hunkId);
-      render();
+      const hunk = currentSession?.hunks?.find(h => h.id === hunkId);
+      if (hunk) updateDiff(hunk);
     });
     cell.appendChild(btn);
     tr.appendChild(cell);
@@ -700,7 +708,7 @@ function renderTableDiff(h: Hunk, td: TableDiff): HTMLElement {
   stats.textContent = td.is_layout_grid
     ? `子图网格 · 共 ${rows.length} 行`
     : `共 ${rows.length} 行，变更 ${changedCount} 行`;
-  left.appendChild(stats);
+  if (viewMode !== "clean") left.appendChild(stats);
   bar.appendChild(left);
 
   if (!td.has_vmerge && rows.length > 10) {
@@ -712,7 +720,7 @@ function renderTableDiff(h: Hunk, td: TableDiff): HTMLElement {
     toggleBtn.addEventListener("click", () => {
       if (isExpanded) expandedTables.delete(h.id);
       else expandedTables.add(h.id);
-      render();
+      updateDiff(h);
     });
     bar.appendChild(toggleBtn);
   }
@@ -723,18 +731,18 @@ function renderTableDiff(h: Hunk, td: TableDiff): HTMLElement {
     grid.className = "table-split-grid";
 
     const oldBox = document.createElement("div");
-    oldBox.className = "table-split-pane";
+    oldBox.className = "table-split-pane split-old";
     const oldLbl = document.createElement("span");
     oldLbl.className = "split-label";
-    oldLbl.textContent = "原文表格（base.docx）";
+    oldLbl.textContent = "原稿";
     oldBox.appendChild(oldLbl);
     oldBox.appendChild(buildHtmlTable(td, h.id, "old"));
 
     const newBox = document.createElement("div");
-    newBox.className = "table-split-pane";
+    newBox.className = "table-split-pane split-new";
     const newLbl = document.createElement("span");
     newLbl.className = "split-label";
-    newLbl.textContent = "候选稿表格（candidate.docx）";
+    newLbl.textContent = "候选稿";
     newBox.appendChild(newLbl);
     newBox.appendChild(buildHtmlTable(td, h.id, "new"));
 
@@ -742,14 +750,20 @@ function renderTableDiff(h: Hunk, td: TableDiff): HTMLElement {
     grid.appendChild(newBox);
     wrap.appendChild(grid);
   } else {
-    const mode = h.kind === "table_insert" ? "new" : h.kind === "table_delete" ? "old" : "unified";
+    const mode = viewMode === "clean" || h.kind === "table_insert" ? "new" : h.kind === "table_delete" ? "old" : "unified";
     wrap.appendChild(buildHtmlTable(td, h.id, mode));
   }
   return wrap;
 }
 
 function renderDiffBody(h: Hunk): HTMLElement {
-  if (h.table_diff && baselineMode === "original") {
+  const wrap = document.createElement("div");
+  wrap.className = "diff-body";
+  if (viewMode === "clean" && (h.kind === "delete" || h.kind === "table_delete")) {
+    wrap.append(label("removed", h.kind === "delete" ? "候选稿中已删除此段" : "候选稿中已删除此表"));
+    return wrap;
+  }
+  if (h.table_diff && (baselineMode === "original" || viewMode === "clean")) {
     const td = h.table_diff;
     if (td.schema === "v2" && td.rows && td.rows.length > 0) {
       return renderTableDiff(h, td);
@@ -759,8 +773,13 @@ function renderDiffBody(h: Hunk): HTMLElement {
     }
   }
 
-  const wrap = document.createElement("div");
-  wrap.className = "diff-body";
+  if (viewMode === "clean") {
+    const text = document.createElement("div");
+    text.className = "diff-unified";
+    appendRichText(text, h.new_text);
+    wrap.append(text);
+    return wrap;
+  }
 
   const usePrev = baselineMode === "prev" && h.round_inline_ops && h.round_inline_ops.length > 0;
   const delSide: "base" | "prev" = usePrev ? "prev" : "base";
@@ -781,7 +800,7 @@ function renderDiffBody(h: Hunk): HTMLElement {
     oldPane.className = "split-pane split-old";
     const oldLabel = document.createElement("span");
     oldLabel.className = "split-label";
-    oldLabel.textContent = usePrev ? "上一轮内容" : "原文（base.docx）";
+    oldLabel.textContent = usePrev ? "上一轮内容" : "原稿";
     oldPane.appendChild(oldLabel);
     oldPane.appendChild(renderInlineOps(ops, "old", delSide));
 
@@ -789,7 +808,7 @@ function renderDiffBody(h: Hunk): HTMLElement {
     newPane.className = "split-pane split-new";
     const newLabel = document.createElement("span");
     newLabel.className = "split-label";
-    newLabel.textContent = "候选稿（candidate.docx）";
+    newLabel.textContent = "候选稿";
     newPane.appendChild(newLabel);
     newPane.appendChild(renderInlineOps(ops, "new", delSide));
 
@@ -814,8 +833,7 @@ function saveDecision(...args: Parameters<typeof persistDecision>) {
 async function persistDecision(
   hunkId: string,
   status: HunkStatus,
-  comment?: string,
-  opts?: { skipRender?: boolean }
+  comment?: string
 ) {
   if (!currentSession?.session_dir) return;
   if (currentSession.status === "finalized") return;
@@ -825,11 +843,7 @@ async function persistDecision(
   hunk.status = status;
   if (comment !== undefined) hunk.comment = comment;
   currentSession.counts = computeCounts(currentSession.hunks ?? []);
-  if (opts?.skipRender) {
-    renderHeaderAndFooter();
-  } else {
-    render();
-  }
+  const session = currentSession;
 
   setSaveStatus("保存中…");
   try {
@@ -842,14 +856,16 @@ async function persistDecision(
         comment: hunk.comment,
       },
     });
+    if (session !== currentSession) return;
     if (res.isError) throw new Error("请重新保存本条意见");
     failedSaves.delete(hunkId);
     const payload = res.structuredContent as { counts?: SessionPayload["counts"]; status?: string } | undefined;
     if (payload?.counts) currentSession.counts = payload.counts;
     if (payload?.status) currentSession.status = payload.status;
-    setSaveStatus(failedSaves.size ? "有意见未保存" : saving.size > 1 ? "保存中…" : "已保存");
+    setSaveStatus(failedSaves.size ? "有意见未保存" : saving.size > 1 || saveTimers.size ? "保存中…" : "已保存");
     renderHeaderAndFooter();
   } catch (err) {
+    if (session !== currentSession) return;
     failedSaves.add(hunkId);
     setSaveStatus("保存失败");
     showToast(`保存出错: ${err instanceof Error ? err.message : String(err)}`);
@@ -858,14 +874,18 @@ async function persistDecision(
 
 function scheduleCommentSave(hunkId: string, value: string) {
   const hunk = currentSession?.hunks?.find((x) => x.id === hunkId);
-  if (hunk) hunk.comment = value;
+  if (hunk) {
+    const hasComment = Boolean(hunk.comment);
+    hunk.comment = value;
+    if (hasComment !== Boolean(value) || search.value) renderOutline();
+  }
   const existing = saveTimers.get(hunkId);
   if (existing !== undefined) window.clearTimeout(existing);
   setSaveStatus("未保存…");
   const timer = window.setTimeout(() => {
     saveTimers.delete(hunkId);
     if (hunk) {
-      void saveDecision(hunkId, hunk.status, hunk.comment, { skipRender: true });
+      void saveDecision(hunkId, hunk.status, hunk.comment);
     }
   }, 350);
   saveTimers.set(hunkId, timer);
@@ -878,7 +898,7 @@ function flushCommentSave(hunkId: string): Promise<void> | undefined {
     saveTimers.delete(hunkId);
     const hunk = currentSession?.hunks?.find((x) => x.id === hunkId);
     if (hunk) {
-      return saveDecision(hunkId, hunk.status, hunk.comment, { skipRender: true });
+      return saveDecision(hunkId, hunk.status, hunk.comment);
     }
   }
   return undefined;
@@ -894,23 +914,246 @@ async function flushAllCommentSaves() {
   return true;
 }
 
-function renderFilterPills() {
-  const hunks = currentSession?.hunks ?? [];
-  const counts = computeCounts(hunks);
-  filterPillsEl.innerHTML = "";
-  for (const opt of FILTER_OPTIONS) {
-    const count = opt.key === "all" ? counts.total : counts[opt.key];
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `filter-pill${activeFilter === opt.key ? " active" : ""}`;
-    btn.textContent = `${opt.label} ${count}`;
-    btn.addEventListener("click", () => {
-      activeFilter = opt.key;
-      focusedIndex = 0;
-      render();
-    });
-    filterPillsEl.appendChild(btn);
+const scroller = document.getElementById("main-content")!;
+const progress = document.getElementById("progress") as HTMLProgressElement;
+const btnNext = document.getElementById("btn-next-pending") as HTMLButtonElement;
+const navModal = document.getElementById("nav-modal") as HTMLDialogElement;
+const batchModal = document.getElementById("batch-modal") as HTMLDialogElement;
+const shortcuts = document.getElementById("shortcuts") as HTMLDialogElement;
+const outline = document.getElementById("outline")!;
+const outlineList = document.getElementById("outline-list")!;
+const search = document.getElementById("search") as HTMLInputElement;
+const wide = window.matchMedia("(min-width: 1040px)");
+const showOutlineBtn = document.getElementById("show-outline")!;
+const workspace = document.querySelector(".workspace")!;
+const cards = new Map<string, HTMLElement>();
+let focusedId = "";
+// Keep a newly rejected item in its filter while the author is writing the comment.
+let editingId = "";
+
+function icon(name: string) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS(svg.namespaceURI, "use");
+  use.setAttribute("href", "#i-" + name);
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(use);
+  return svg;
+}
+
+function label(className: string, text: string) {
+  const span = document.createElement("span");
+  span.className = className;
+  span.textContent = text;
+  return span;
+}
+
+function focusHunk(id: string, jump = false) {
+  cards.get(focusedId)?.classList.remove("focused");
+  focusedId = id;
+  const card = cards.get(id);
+  card?.classList.add("focused");
+  if (jump && card) {
+    card.scrollIntoView({ block: "start" });
+    scroller.focus({ preventScroll: true });
   }
+  outlineList.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  const link = document.getElementById("nav-" + id);
+  link?.setAttribute("aria-current", "true");
+  if (jump) link?.scrollIntoView({ block: "nearest" });
+}
+
+function jumpTo(id: string) {
+  if (navModal.open) navModal.close();
+  if (editingId && editingId !== id) {
+    editingId = "";
+    refreshFilter();
+  }
+  focusHunk(id, true);
+}
+
+function nextPending() {
+  const hunks = currentSession?.hunks ?? [];
+  const start = hunks.findIndex(h => h.id === focusedId);
+  const next = hunks.slice(start + 1).find(h => h.status === "pending") ?? hunks.find(h => h.status === "pending");
+  if (!next) return;
+  if (activeFilter !== "all" && activeFilter !== "pending") selectFilter("pending");
+  jumpTo(next.id);
+}
+
+function renderOutline() {
+  const q = search.value.trim().toLowerCase();
+  const fragment = document.createDocumentFragment();
+  let previousSection = "";
+  let previousChapter = "";
+  let count = 0;
+  for (const h of getVisibleHunks()) {
+    if (q && ![h.id, h.section, h.table_title, h.old_text, h.new_text, h.comment].join(" ").toLowerCase().includes(q)) continue;
+    const section = h.section || "文档开头";
+    if (section !== previousSection) {
+      const parts = section.split(" > ");
+      const chapter = parts.length > 1 ? parts[0] : "";
+      if (chapter && chapter !== previousChapter) fragment.append(label("outline-chapter", chapter));
+      previousChapter = chapter;
+      const heading = label("outline-section", parts.at(-1)!);
+      heading.title = section;
+      fragment.append(heading);
+      previousSection = section;
+    }
+    count++;
+    const entry = document.createElement("button");
+    entry.id = "nav-" + h.id;
+    entry.className = "outline-item status-" + h.status;
+    if (focusedId === h.id) entry.setAttribute("aria-current", "true");
+    const snippet = (h.table_title || h.new_text || h.old_text || "").replace(/⟨IMG:[^⟩]+⟩/g, "插图")
+      .replace(/⟨D?M:[^⟩]+⟩/g, "公式").trim() || KIND_LABELS[h.kind];
+    entry.title = [h.id, STATUS_LABELS[h.status], snippet.slice(0, 90)].join("  ");
+    const symbol = { pending: "pending", approved: "check", rejected: "x", reverted: "undo" }[h.status];
+    entry.setAttribute("aria-label", entry.title);
+    entry.append(icon(symbol), label("outline-id", h.id), label("snippet", snippet));
+    if (h.comment) entry.append(icon("comment"));
+    entry.addEventListener("click", () => jumpTo(h.id));
+    fragment.append(entry);
+  }
+  document.getElementById("outline-count")!.textContent = String(count);
+  if (!count) fragment.append(label("outline-empty", q ? "未找到匹配的修改" : "暂无修改"));
+  outlineList.replaceChildren(fragment);
+}
+
+function selectFilter(key: typeof activeFilter) {
+  activeFilter = key;
+  editingId = "";
+  search.value = "";
+  refreshFilter();
+  focusHunk(getVisibleHunks()[0]?.id ?? "");
+  scroller.scrollTop = outlineList.scrollTop = 0;
+}
+
+function refreshFilter() {
+  const visible = getVisibleHunks();
+  const ids = new Set(visible.map(h => h.id));
+  let previous = "";
+  for (const [id, card] of cards) {
+    card.hidden = !ids.has(id);
+    if (card.hidden) continue;
+    const heading = card.querySelector<HTMLElement>(".section-name")!;
+    heading.hidden = previous === heading.title;
+    previous = heading.title;
+  }
+  const empty = !currentSession || currentSession.empty;
+  stateBannerEl.classList.toggle("hidden", !!visible.length);
+  if (empty) {
+    stateBannerEl.textContent = currentSession?.message || "暂无审阅会话，请先创建候选稿。";
+  } else if (!visible.length) {
+    stateBannerEl.textContent = activeFilter === "all" ? "本轮没有检测到差异。" : "当前筛选下没有修改项。";
+  }
+  renderOutline();
+  renderHeaderAndFooter();
+}
+
+function renderFilterPills(counts: ReturnType<typeof computeCounts>) {
+  for (const [i, opt] of FILTER_OPTIONS.entries()) {
+    let btn = filterPillsEl.children[i] as HTMLButtonElement | undefined;
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.className = "filter-pill";
+      btn.append(opt.label, label("count", ""));
+      btn.addEventListener("click", () => selectFilter(opt.key));
+      filterPillsEl.append(btn);
+      filterMenu.add(new Option(opt.label, opt.key));
+    }
+    const count = opt.key === "all" ? counts.total : counts[opt.key];
+    btn.setAttribute("aria-pressed", String(activeFilter === opt.key));
+    btn.lastElementChild!.textContent = String(count);
+    filterMenu.options[i].text = opt.label + " " + count;
+  }
+  filterMenu.value = activeFilter;
+}
+
+function renderHeaderAndFooter() {
+  const counts = computeCounts(currentSession?.hunks ?? []);
+  renderFilterPills(counts);
+  const done = counts.total - counts.pending;
+  const finalized = currentSession?.status === "finalized";
+  const pending = counts.pending > 0 && !finalized;
+  progress.max = counts.total || 1;
+  progress.value = done;
+  progressTextEl.textContent = "已审 " + done + " / " + counts.total;
+  btnBatchApprove.classList.toggle("hidden", !pending);
+  btnNext.classList.toggle("hidden", !pending);
+  btnPrimarySubmit.classList.toggle("hidden", pending || finalized || !counts.total);
+  btnPrimarySubmit.disabled = pending || finalized || !counts.total;
+  const rework = counts.rejected || counts.reverted;
+  if (localPanel) btnPrimarySubmit.textContent = rework ? "复制返工指令给 Codex" : "复制定稿指令给 Codex";
+  else btnPrimarySubmit.textContent = rework ? "提交返工意见" : "提交定稿指令";
+  const status = currentSession?.status;
+  statusBadgeEl.className = status ? "session-status status-" + status : "hidden";
+  statusBadgeEl.textContent = finalized ? "已定稿" : status === "approved" ? "全部通过" : "审阅中";
+}
+
+function updateCard(h: Hunk) {
+  const card = cards.get(h.id)!;
+  card.dataset.status = h.status;
+  const badge = card.querySelector(".decision")!;
+  badge.textContent = STATUS_LABELS[h.status];
+  for (const btn of card.querySelectorAll<HTMLButtonElement>(".action-btn")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.status === h.status));
+  }
+}
+
+function toggleComment(h: Hunk, open: boolean) {
+  const card = cards.get(h.id)!;
+  const textarea = card.querySelector("textarea")!;
+  textarea.hidden = !open;
+  card.querySelector(".comment-toggle")!.setAttribute("aria-expanded", String(open));
+  if (open) {
+    textarea.focus({ preventScroll: true });
+    textarea.scrollIntoView({ block: "nearest" });
+  } else if (editingId === h.id) {
+    const before = getVisibleHunks();
+    editingId = "";
+    refreshFilter();
+    focusAfterRemoval(before, h);
+  }
+}
+
+function focusAfterRemoval(before: Hunk[], h: Hunk) {
+  const next = before.slice(before.indexOf(h) + 1).find(item => !cards.get(item.id)?.hidden)
+    ?? getVisibleHunks().at(-1);
+  focusHunk(next?.id ?? "", !!next);
+}
+
+function decide(h: Hunk, status: HunkStatus) {
+  if (currentSession?.status === "finalized") return;
+  const visible = getVisibleHunks();
+  const reject = status === "rejected";
+  editingId = reject && activeFilter !== "all" && activeFilter !== status ? h.id : "";
+  void saveDecision(h.id, status, h.comment);
+  updateCard(h);
+  refreshFilter();
+  if (cards.get(h.id)?.hidden) {
+    focusAfterRemoval(visible, h);
+  } else {
+    focusHunk(h.id);
+    if (reject) toggleComment(h, true);
+  }
+}
+
+function updateDiff(h: Hunk) {
+  cards.get(h.id)?.querySelector(".diff-body")?.replaceWith(renderDiffBody(h));
+}
+
+function setView(view: typeof viewMode, baseline: typeof baselineMode) {
+  viewMode = view;
+  baselineMode = baseline;
+  btnViewUnified.setAttribute("aria-pressed", String(view === "unified"));
+  btnViewSplit.setAttribute("aria-pressed", String(view === "split"));
+  btnViewClean.setAttribute("aria-pressed", String(view === "clean"));
+  baselineToggleEl.classList.toggle("hidden", view === "clean" || (currentSession?.round ?? 0) < 2);
+  btnBaseOriginal.setAttribute("aria-pressed", String(baseline === "original"));
+  btnBasePrev.setAttribute("aria-pressed", String(baseline === "prev"));
+  hunkListEl.dataset.view = view;
 }
 
 function renderSessionSelect() {
@@ -929,204 +1172,90 @@ function renderSessionSelect() {
   }
 }
 
-function renderHeaderAndFooter() {
-  if (!currentSession || currentSession.empty) {
-    sessionTitleEl.textContent = "论文 Diff 审阅";
-    roundBadgeEl.classList.add("hidden");
-    statusBadgeEl.classList.add("hidden");
-    roundSummaryEl.classList.add("hidden");
-    baselineToggleEl.classList.add("hidden");
-    progressTextEl.textContent = "暂无审阅会话";
-    btnBatchApprove.classList.add("hidden");
-    btnPrimarySubmit.disabled = true;
-    btnPrimarySubmit.textContent = "等待打开会话";
-    return;
-  }
-
-  sessionTitleEl.textContent = currentSession.title || "论文 Diff 审阅";
-  const round = currentSession.round ?? 0;
-  roundBadgeEl.textContent = `第 ${round} 轮`;
-  roundBadgeEl.classList.remove("hidden");
-
-  if (currentSession.status) {
-    statusBadgeEl.textContent =
-      currentSession.status === "finalized"
-        ? "已写入正式稿"
-        : currentSession.status === "approved"
-          ? "全部通过"
-          : "审阅中";
-    statusBadgeEl.className = `badge badge-status-${currentSession.status}`;
-  } else {
-    statusBadgeEl.classList.add("hidden");
-  }
-
-  if (currentSession.round_summary) {
-    roundSummaryEl.innerHTML = "";
-    appendRichText(roundSummaryEl, currentSession.round_summary);
-    roundSummaryEl.classList.remove("hidden");
-  } else {
-    roundSummaryEl.classList.add("hidden");
-  }
-
-  if (round >= 2) {
-    baselineToggleEl.classList.remove("hidden");
-  } else {
-    baselineToggleEl.classList.add("hidden");
-    baselineMode = "original";
-  }
-
-  renderSessionSelect();
-  renderFilterPills();
-
-  const hunks = currentSession.hunks ?? [];
-  const counts = computeCounts(hunks);
-  const done = counts.approved + counts.rejected + counts.reverted;
-  progressTextEl.textContent = `已处理 ${done}/${counts.total}（通过 ${counts.approved} · 不通过 ${counts.rejected} · 放弃 ${counts.reverted} · 待审 ${counts.pending}）`;
-
-  if (counts.pending > 0 && currentSession.status !== "finalized") {
-    btnBatchApprove.classList.remove("hidden");
-  } else {
-    btnBatchApprove.classList.add("hidden");
-  }
-
-  if (currentSession.status === "finalized") {
-    btnPrimarySubmit.disabled = true;
-    btnPrimarySubmit.textContent = "已写入正式论文";
-  } else if (counts.total === 0) {
-    btnPrimarySubmit.disabled = true;
-    btnPrimarySubmit.textContent = "当前无差异";
-  } else if (counts.pending > 0) {
-    btnPrimarySubmit.disabled = true;
-    btnPrimarySubmit.textContent = `还有 ${counts.pending} 条待审`;
-  } else if (counts.rejected > 0 || counts.reverted > 0) {
-    btnPrimarySubmit.disabled = false;
-    btnPrimarySubmit.textContent = localPanel ? "复制返工指令给 Codex" : `提交反馈，让 AI 修改（不通过 ${counts.rejected} / 放弃 ${counts.reverted}）`;
-  } else {
-    btnPrimarySubmit.disabled = false;
-    btnPrimarySubmit.textContent = localPanel ? "复制定稿指令给 Codex" : "全部通过，写入正式论文并验收";
-  }
+function updateSummaryToggle() {
+  const expanded = summaryToggle.getAttribute("aria-expanded") === "true";
+  summaryToggle.hidden = !expanded && roundSummaryEl.scrollWidth <= roundSummaryEl.parentElement!.clientWidth;
+  summaryToggle.textContent = expanded ? "收起" : "展开";
 }
 
+new ResizeObserver(updateSummaryToggle).observe(roundSummaryEl.parentElement!);
+summaryToggle.addEventListener("click", () => {
+  summaryToggle.setAttribute("aria-expanded", String(summaryToggle.getAttribute("aria-expanded") !== "true"));
+  updateSummaryToggle();
+});
+
 function render() {
-  renderHeaderAndFooter();
-  hunkListEl.innerHTML = "";
-
-  if (!currentSession || currentSession.empty) {
-    stateBannerEl.classList.remove("hidden");
-    stateBannerEl.textContent = currentSession?.message || "暂无审阅会话，请让 AI 先创建会话并打开审阅面板。";
-    return;
-  }
-
-  const visible = getVisibleHunks();
-  if (visible.length === 0) {
-    stateBannerEl.classList.remove("hidden");
-    stateBannerEl.textContent = activeFilter === "all" ? "当前没有检测到差异。" : "当前筛选条件下没有修改项。";
-    return;
-  }
-  stateBannerEl.classList.add("hidden");
-
-  if (focusedIndex >= visible.length) focusedIndex = visible.length - 1;
-  if (focusedIndex < 0) focusedIndex = 0;
-
-  visible.forEach((h, idx) => {
+  const session = currentSession;
+  sessionTitleEl.textContent = session?.title || "论文 Diff 审阅";
+  sessionTitleEl.title = sessionTitleEl.textContent;
+  document.title = sessionTitleEl.textContent;
+  const round = session?.round ?? 0;
+  roundBadgeEl.textContent = "第 " + round + " 轮";
+  roundBadgeEl.classList.toggle("hidden", !round);
+  roundSummaryEl.replaceChildren();
+  if (session?.round_summary) appendRichText(roundSummaryEl, session.round_summary);
+  roundSummaryEl.title = session?.round_summary ?? "";
+  roundSummaryEl.classList.toggle("hidden", !session?.round_summary);
+  summaryToggle.setAttribute("aria-expanded", "false");
+  updateSummaryToggle();
+  setView(viewMode, round < 2 ? "original" : baselineMode);
+  renderSessionSelect();
+  cards.clear();
+  hunkListEl.replaceChildren();
+  const isFinalized = session?.status === "finalized";
+  const hunks = session?.hunks ?? [];
+  for (const h of hunks) {
     const card = document.createElement("article");
-    card.className = `hunk-card status-${h.status}${idx === focusedIndex ? " focused" : ""}`;
+    card.className = "hunk-card";
     card.dataset.hunkId = h.id;
-
-    // Header
-    const header = document.createElement("div");
+    cards.set(h.id, card);
+    const heading = document.createElement("h2");
+    heading.className = "section-name";
+    heading.title = h.section || "文档开头";
+    heading.textContent = heading.title.split(" > ").at(-1)!;
+    const change = document.createElement("div");
+    change.className = "change";
+    const proof = document.createElement("div");
+    proof.className = "proof";
+    proof.append(renderDiffBody(h));
+    const annotation = document.createElement("div");
+    annotation.className = "annotation";
+    const header = document.createElement("header");
     header.className = "hunk-header";
     const meta = document.createElement("div");
     meta.className = "hunk-meta";
-
-    const idSpan = document.createElement("span");
-    idSpan.className = "hunk-id";
-    idSpan.textContent = h.id;
-    meta.appendChild(idSpan);
-
-    const kindBadge = document.createElement("span");
-    kindBadge.className = "badge badge-kind";
-    kindBadge.textContent = KIND_LABELS[h.kind] || h.kind;
-    meta.appendChild(kindBadge);
-
-    if ((currentSession?.round ?? 0) >= 2 && h.updated_in_round === currentSession?.round) {
-      const updBadge = document.createElement("span");
-      updBadge.className = "badge badge-updated";
-      updBadge.textContent = "本轮更新";
-      meta.appendChild(updBadge);
-    }
-
-    if (h.unchanged_since_reject) {
-      const uncBadge = document.createElement("span");
-      uncBadge.className = "badge badge-updated";
-      uncBadge.textContent = "上轮未改动";
-      meta.appendChild(uncBadge);
-    }
-
-    if (h.manual_revert_required) {
-      const manBadge = document.createElement("span");
-      manBadge.className = "badge badge-status-rejected";
-      manBadge.textContent = "需手工回退";
-      meta.appendChild(manBadge);
-    }
-
-    const secSpan = document.createElement("span");
-    secSpan.className = "section-path";
-    secSpan.textContent = h.section || "文档开头";
-    meta.appendChild(secSpan);
-
-    const stBadge = document.createElement("span");
-    stBadge.className = `badge badge-status-${h.status}`;
-    stBadge.textContent = STATUS_LABELS[h.status] || h.status;
-
-    header.appendChild(meta);
-    header.appendChild(stBadge);
-    header.addEventListener("click", () => {
-      focusedIndex = idx;
-      document.querySelectorAll(".hunk-card").forEach((el, i) => {
-        el.classList.toggle("focused", i === focusedIndex);
-      });
-    });
-    card.appendChild(header);
-
-    // AI Reason banner
+    const formula = h.kind === "modify" && /^⟨DM:[^⟩]+⟩$/.test(h.new_text.trim());
+    meta.append(label("hunk-id", h.id), label("kind", formula ? "公式修改" : KIND_LABELS[h.kind] || h.kind));
+    if (h.manual_revert_required) meta.append(label("badge warning", "需手工回退"));
+    if (h.unchanged_since_reject) meta.append(label("badge warning", "上轮未改动"));
+    if (round >= 2 && h.updated_in_round === round) meta.append(label("badge updated", "本轮更新"));
+    header.append(meta, label("decision", ""));
+    annotation.append(header);
+    change.append(proof, annotation);
+    card.append(heading, change);
     if (h.ai_reason) {
       const reason = document.createElement("div");
-      reason.className = "reason-banner";
-      const lbl = document.createElement("span");
-      lbl.className = "reason-label";
-      lbl.textContent = "修改说明：";
-      reason.appendChild(lbl);
+      reason.className = "reason";
       appendRichText(reason, h.ai_reason);
-      card.appendChild(reason);
+      reason.title = "修改说明";
+      annotation.append(reason);
     }
-
-    // Collapsible context
     if (h.context_before || h.context_after) {
       const details = document.createElement("details");
       details.className = "context-drawer";
       const summary = document.createElement("summary");
-      summary.textContent = "查看上下文";
-      details.appendChild(summary);
-      if (h.context_before) {
-        const cb = document.createElement("div");
-        cb.className = "context-text";
-        cb.appendChild(document.createTextNode("上文："));
-        appendRichText(cb, h.context_before);
-        details.appendChild(cb);
+      summary.append(icon("chevron"), "上下文");
+      details.append(summary);
+      for (const [title, value] of [["上文", h.context_before], ["下文", h.context_after]]) {
+        if (!value) continue;
+        const p = document.createElement("div");
+        p.className = "context-text";
+        p.append(label("context-label", title!));
+        appendRichText(p, value);
+        details.append(p);
       }
-      if (h.context_after) {
-        const ca = document.createElement("div");
-        ca.className = "context-text";
-        ca.appendChild(document.createTextNode("下文："));
-        appendRichText(ca, h.context_after);
-        details.appendChild(ca);
-      }
-      card.appendChild(details);
+      proof.append(details);
     }
-
-    // Diff body
-    card.appendChild(renderDiffBody(h));
 
     // Multi-round history drawer
     if (h.history && h.history.length > 0) {
@@ -1148,65 +1277,76 @@ function render() {
         item.appendChild(ht);
         hDetails.appendChild(item);
       }
-      card.appendChild(hDetails);
+      proof.appendChild(hDetails);
     }
 
-    // Actions & comment
-    const actions = document.createElement("div");
-    actions.className = "hunk-actions";
-
-    const isFinalized = currentSession?.status === "finalized";
-    const row = document.createElement("div");
-    row.className = "action-row";
-
-    const btnApprove = document.createElement("button");
-    btnApprove.type = "button";
-    btnApprove.className = `action-btn${h.status === "approved" ? " active-approve" : ""}`;
-    btnApprove.textContent = "通过 (a)";
-    btnApprove.disabled = isFinalized;
-    btnApprove.addEventListener("click", () => void saveDecision(h.id, "approved", h.comment));
-
-    const btnReject = document.createElement("button");
-    btnReject.type = "button";
-    btnReject.className = `action-btn${h.status === "rejected" ? " active-reject" : ""}`;
-    btnReject.textContent = "不通过 (r)";
-    btnReject.disabled = isFinalized;
-    btnReject.addEventListener("click", () => {
-      void saveDecision(h.id, "rejected", h.comment);
-      const newCard = document.querySelector(`.hunk-card[data-hunk-id="${h.id}"]`);
-      newCard?.querySelector("textarea")?.focus();
-    });
-
-    const btnRevert = document.createElement("button");
-    btnRevert.type = "button";
-    btnRevert.className = `action-btn${h.status === "reverted" ? " active-revert" : ""}`;
-    btnRevert.textContent = "放弃修改 (u)";
-    btnRevert.disabled = isFinalized;
-    btnRevert.addEventListener("click", () => void saveDecision(h.id, "reverted", h.comment));
-
-    row.appendChild(btnApprove);
-    row.appendChild(btnReject);
-    row.appendChild(btnRevert);
-    actions.appendChild(row);
-
-    const textarea = document.createElement("textarea");
-    textarea.className = "comment-box";
-    textarea.disabled = isFinalized;
-    textarea.placeholder = h.last_comment
-      ? `上轮意见：${h.last_comment}（可在此补充本轮意见）`
-      : "填写审阅批注或修改要求…";
-    textarea.value = h.comment || "";
-    textarea.addEventListener("input", () => scheduleCommentSave(h.id, textarea.value));
-    textarea.addEventListener("blur", () => void flushCommentSave(h.id));
-    actions.appendChild(textarea);
-
-    card.appendChild(actions);
-    hunkListEl.appendChild(card);
-  });
+    if (isFinalized) {
+      if (h.comment) {
+        const note = label("saved-comment", h.comment);
+        note.prepend(icon("comment"));
+        annotation.append(note);
+      }
+    } else {
+      const actions = document.createElement("div");
+      actions.className = "hunk-actions";
+      const row = document.createElement("div");
+      row.className = "action-row";
+      for (const [status, text, symbol, key] of [
+        ["approved", "通过", "check", "A"],
+        ["rejected", "不通过", "x", "R"],
+        ["reverted", "放弃", "undo", "U"],
+      ] as const) {
+        const btn = document.createElement("button");
+        btn.className = "action-btn";
+        btn.dataset.status = status;
+        btn.title = (status === "reverted" ? "放弃修改" : text) + " (" + key + ")";
+        btn.append(icon(symbol), text);
+        btn.addEventListener("click", () => decide(h, status));
+        row.append(btn);
+      }
+      const toggle = document.createElement("button");
+      toggle.className = "comment-toggle";
+      toggle.title = "批注 (C)";
+      toggle.append(icon("comment"), label("comment-label", "批注"));
+      toggle.setAttribute("aria-label", "批注");
+      const textarea = document.createElement("textarea");
+      textarea.className = "comment-box";
+      textarea.hidden = !h.comment && h.status !== "rejected";
+      textarea.setAttribute("aria-label", h.id + " 审阅批注");
+      textarea.placeholder = h.last_comment ? "上轮意见 · " + h.last_comment : "写下修改建议，批注会自动保存…";
+      textarea.value = h.comment || "";
+      textarea.addEventListener("input", () => scheduleCommentSave(h.id, textarea.value));
+      textarea.addEventListener("blur", () => void flushCommentSave(h.id));
+      toggle.setAttribute("aria-expanded", String(!textarea.hidden));
+      toggle.addEventListener("click", () => toggleComment(h, textarea.hidden));
+      row.append(toggle);
+      actions.append(row, textarea);
+      annotation.append(actions);
+    }
+    card.addEventListener("pointerdown", () => focusHunk(h.id));
+    card.addEventListener("focusin", () => focusHunk(h.id));
+    updateCard(h);
+    hunkListEl.append(card);
+  }
+  refreshFilter();
+  const visible = getVisibleHunks();
+  if (!visible.some(h => h.id === focusedId)) focusedId = visible[0]?.id ?? "";
+  focusHunk(focusedId);
 }
 
 function applyPayload(payload: SessionPayload | undefined) {
   if (!payload) return;
+  if (payload.session_dir !== currentSession?.session_dir || payload.round !== currentSession?.round) {
+    editingId = focusedId = search.value = "";
+    activeFilter = "all";
+    baselineMode = "original";
+    scroller.scrollTop = outlineList.scrollTop = 0;
+    expandedTables.clear();
+    mediaCache.clear();
+    setSaveStatus("");
+  }
+  for (const timer of saveTimers.values()) window.clearTimeout(timer);
+  saveTimers.clear();
   failedSaves.clear();
   currentSession = payload;
   if (Array.isArray(payload.recent_sessions)) {
@@ -1246,6 +1386,7 @@ async function handleBatchApprove() {
       return;
     }
     await loadSession(currentSession.session_dir);
+    if (activeFilter === "pending") selectFilter("all");
     showToast("已将其余待审项全部标记为通过");
   } catch (err) {
     showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1297,77 +1438,135 @@ function applyHostContext(ctx: ReturnType<App["getHostContext"]> | undefined) {
   }
 }
 
-// Event bindings
-btnViewUnified.addEventListener("click", () => {
-  viewMode = "unified";
-  btnViewUnified.classList.add("active");
-  btnViewSplit.classList.remove("active");
-  render();
+function keepReadingPosition(update: () => void) {
+  const anchor = cards.get(focusedId);
+  const top = anchor?.getBoundingClientRect().top;
+  update();
+  if (anchor && top !== undefined) scroller.scrollTop += anchor.getBoundingClientRect().top - top;
+}
+
+function changeView(view: typeof viewMode, baseline: typeof baselineMode) {
+  if (view === viewMode && baseline === baselineMode) return;
+  keepReadingPosition(() => {
+    setView(view, baseline);
+    for (const h of currentSession?.hunks ?? []) updateDiff(h);
+  });
+}
+
+btnViewClean.addEventListener("click", () => changeView("clean", baselineMode));
+btnViewUnified.addEventListener("click", () => changeView("unified", baselineMode));
+btnViewSplit.addEventListener("click", () => changeView("split", baselineMode));
+btnBaseOriginal.addEventListener("click", () => changeView(viewMode, "original"));
+btnBasePrev.addEventListener("click", () => changeView(viewMode, "prev"));
+filterMenu.addEventListener("change", () => selectFilter(FILTER_OPTIONS[filterMenu.selectedIndex].key));
+
+sessionSelectEl.addEventListener("change", async () => {
+  const dir = sessionSelectEl.value;
+  if (dir && await flushAllCommentSaves()) await loadSession(dir);
+  sessionSelectEl.value = currentSession?.session_dir ?? "";
 });
 
-btnViewSplit.addEventListener("click", () => {
-  viewMode = "split";
-  btnViewSplit.classList.add("active");
-  btnViewUnified.classList.remove("active");
-  render();
+btnNext.addEventListener("click", nextPending);
+btnBatchApprove.addEventListener("click", () => {
+  const count = computeCounts(currentSession?.hunks ?? []).pending;
+  document.getElementById("batch-title")!.textContent = "确认通过其余 " + count + " 条待审修改？";
+  batchModal.returnValue = "";
+  batchModal.showModal();
 });
-
-btnBaseOriginal.addEventListener("click", () => {
-  baselineMode = "original";
-  btnBaseOriginal.classList.add("active");
-  btnBasePrev.classList.remove("active");
-  render();
+batchModal.addEventListener("close", () => {
+  if (batchModal.returnValue === "approve") void handleBatchApprove();
 });
-
-btnBasePrev.addEventListener("click", () => {
-  baselineMode = "prev";
-  btnBasePrev.classList.add("active");
-  btnBaseOriginal.classList.remove("active");
-  render();
-});
-
-sessionSelectEl.addEventListener("change", () => {
-  if (sessionSelectEl.value) {
-    void loadSession(sessionSelectEl.value);
-  }
-});
-
-btnBatchApprove.addEventListener("click", () => void handleBatchApprove());
 btnPrimarySubmit.addEventListener("click", () => void handlePrimarySubmit());
+document.getElementById("help")!.addEventListener("click", () => shortcuts.showModal());
 lightboxCloseBtn.addEventListener("click", closeLightbox);
 lightboxEl.querySelector(".lightbox-backdrop")?.addEventListener("click", closeLightbox);
 
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !lightboxEl.classList.contains("hidden")) {
-    closeLightbox();
+function showOutline() {
+  if (wide.matches) {
+    keepReadingPosition(() => workspace.classList.remove("no-rail"));
+    showOutlineBtn.setAttribute("aria-expanded", "true");
+  } else {
+    navModal.append(outline);
+    navModal.showModal();
+    showOutlineBtn.setAttribute("aria-expanded", "true");
+  }
+  search.focus();
+  search.select();
+}
+showOutlineBtn.setAttribute("aria-expanded", String(wide.matches));
+showOutlineBtn.addEventListener("click", () => {
+  if (wide.matches && !workspace.classList.contains("no-rail")) {
+    keepReadingPosition(() => workspace.classList.add("no-rail"));
+    showOutlineBtn.setAttribute("aria-expanded", "false");
+  } else {
+    showOutline();
+  }
+});
+document.getElementById("close-outline")!.addEventListener("click", () => navModal.close());
+navModal.addEventListener("close", () => {
+  document.getElementById("rail")!.append(outline);
+  showOutlineBtn.setAttribute("aria-expanded", String(wide.matches));
+});
+wide.addEventListener("change", () => {
+  workspace.classList.remove("no-rail");
+  showOutlineBtn.setAttribute("aria-expanded", String(wide.matches));
+  if (wide.matches && navModal.open) navModal.close();
+});
+search.addEventListener("input", renderOutline);
+search.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.isComposing) outlineList.querySelector("button")?.click();
+});
+
+// Keep keyboard actions on screen after manual scrolling.
+let scrollFrame = 0;
+scroller.addEventListener("scroll", () => {
+  if (scrollFrame) return;
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0;
+    const bounds = scroller.getBoundingClientRect();
+    const rect = cards.get(focusedId)?.getBoundingClientRect();
+    if (rect && rect.bottom > bounds.top + 24 && rect.top < bounds.bottom - 24) return;
+    const first = getVisibleHunks().find(h => cards.get(h.id)!.getBoundingClientRect().bottom > bounds.top + 24);
+    if (first) {
+      focusHunk(first.id);
+      if (wide.matches) document.getElementById("nav-" + first.id)?.scrollIntoView({ block: "nearest" });
+    }
+  });
+});
+
+document.addEventListener("keydown", e => {
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (!lightboxEl.classList.contains("hidden")) {
+    if (e.key === "Escape") closeLightbox();
     return;
   }
-  const target = e.target as HTMLElement | null;
-  if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
-  const visible = getVisibleHunks();
-  if (visible.length === 0) return;
-
-  if (e.key === "j") {
-    focusedIndex = Math.min(visible.length - 1, focusedIndex + 1);
-    render();
-    document.querySelector(`.hunk-card[data-hunk-id="${visible[focusedIndex].id}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-  } else if (e.key === "k") {
-    focusedIndex = Math.max(0, focusedIndex - 1);
-    render();
-    document.querySelector(`.hunk-card[data-hunk-id="${visible[focusedIndex].id}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-  } else if (e.key === "a" && currentSession?.status !== "finalized") {
-    const h = visible[focusedIndex];
-    void saveDecision(h.id, "approved", h.comment);
-  } else if (e.key === "r" && currentSession?.status !== "finalized") {
-    e.preventDefault();
-    const h = visible[focusedIndex];
-    void saveDecision(h.id, "rejected", h.comment);
-    const card = document.querySelector(`.hunk-card[data-hunk-id="${h.id}"]`);
-    card?.querySelector("textarea")?.focus();
-  } else if (e.key === "u" && currentSession?.status !== "finalized") {
-    const h = visible[focusedIndex];
-    void saveDecision(h.id, "reverted", h.comment);
+  if (document.querySelector("dialog[open]")) return;
+  const target = e.target as HTMLElement;
+  if (target.matches("textarea, input, select, [contenteditable]")) {
+    if (e.key === "Escape") target.blur();
+    return;
   }
+  if (e.key === "/") {
+    e.preventDefault();
+    showOutline();
+    return;
+  }
+  if (e.key === "n") return nextPending();
+  const visible = getVisibleHunks();
+  const index = visible.findIndex(h => h.id === focusedId);
+  if (index < 0) return;
+  if (e.key === "j" || e.key === "k") {
+    const next = visible[index + (e.key === "j" ? 1 : -1)];
+    if (next) jumpTo(next.id);
+    return;
+  }
+  if (e.repeat || currentSession?.status === "finalized") return;
+  const h = visible[index];
+  if (e.key === "r" || e.key === "c") e.preventDefault();
+  if (e.key === "a") decide(h, "approved");
+  if (e.key === "r") decide(h, "rejected");
+  if (e.key === "u") decide(h, "reverted");
+  if (e.key === "c") toggleComment(h, true);
 });
 
 // Register MCP App handlers BEFORE connect()

@@ -11,7 +11,7 @@ import { createLocalReview } from "./local-review";
 
 const execFileAsync = promisify(execFile);
 
-const UI_RESOURCE_URI = "ui://thesis-diff/app-v3.html";
+const UI_RESOURCE_URI = "ui://thesis-diff/app-v4.html";
 const UI_MIME_TYPE = "text/html;profile=mcp-app";
 const MAX_RECENT_SESSIONS = 20;
 const MAX_PAYLOAD_BYTES = 900 * 1024; // stay safely under 1 MiB
@@ -219,7 +219,7 @@ function textResult(obj: unknown, isError = false) {
 
 const server = new McpServer({
   name: "thesis-diff-review",
-  version: "1.2.0",
+  version: "1.3.0",
 });
 
 // UI Resource
