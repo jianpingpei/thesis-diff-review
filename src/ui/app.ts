@@ -3,9 +3,13 @@ import katex from "katex";
 
 type HunkStatus = "pending" | "approved" | "rejected" | "reverted";
 
+type WordStyle = Record<string, string>;
+
 interface InlineOp {
   op: "equal" | "delete" | "insert";
   text: string;
+  before?: WordStyle;
+  after?: WordStyle;
 }
 
 interface TableCellDiff {
@@ -52,6 +56,7 @@ interface MediaPayload {
 }
 
 interface HistoryEntry {
+  rewritten?: boolean;
   round: number;
   prev_text: string;
   new_text: string;
@@ -60,6 +65,12 @@ interface HistoryEntry {
 }
 
 interface Hunk {
+  editable?: boolean;
+  rewritten?: boolean;
+  cand_xml_hash: string;
+  old_paragraph_format?: WordStyle;
+  new_paragraph_format?: WordStyle;
+  prev_paragraph_format?: WordStyle;
   id: string;
   kind: string;
   section: string;
@@ -131,7 +142,7 @@ const FILTER_OPTIONS: Array<{ key: "all" | HunkStatus; label: string }> = [
   { key: "reverted", label: "已放弃" },
 ];
 
-const app = new App({ name: "thesis-diff-review", version: "1.3.0" });
+const app = new App({ name: "thesis-diff-review", version: "1.4.0" });
 const localPanel = location.hostname === "127.0.0.1" && /^#[a-f0-9]{48}$/.test(location.hash);
 const reviewToken = location.hash.slice(1);
 if (localPanel) window.addEventListener("hashchange", () => location.reload());
@@ -478,16 +489,82 @@ function appendRichText(
   }
 }
 
+const formatNames: WordStyle = {
+  b: "加粗", i: "斜体", strike: "删除线", dstrike: "双删除线", u: "下划线", vertAlign: "上下标",
+  color: "字体颜色", highlight: "突出显示", sz: "字号", rStyle: "字符样式", ascii: "西文字体",
+  eastAsia: "中文字体", hAnsi: "非东亚字体", "pStyle.val": "段落样式", "jc.val": "对齐",
+  "spacing.before": "段前", "spacing.after": "段后", "spacing.line": "行距", "spacing.lineRule": "行距规则",
+  "ind.left": "左缩进", "ind.right": "右缩进", "ind.firstLine": "首行缩进", "ind.hanging": "悬挂缩进",
+};
+
+function formatChanges(before: WordStyle = {}, after: WordStyle = {}) {
+  const changes: string[] = [];
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const a = before[key], b = after[key];
+    if (a === b) continue;
+    const name = formatNames[key] ?? key;
+    if (["b", "i", "strike", "dstrike"].includes(key)) {
+      changes.push(b === "1" ? name : a === "1" || b === "0" ? "取消" + name : name + "恢复继承");
+    } else if (key === "u" && (!b || b === "none" || b === "single")) {
+      changes.push(b === "single" ? name : "取消下划线");
+    } else {
+      const display = (v?: string) => {
+        if (!v) return "默认";
+        if (key === "sz") return Number(v) / 2 + " pt";
+        if (key === "vertAlign") return v === "superscript" ? "上标" : v === "subscript" ? "下标" : "基线";
+        if (key === "jc.val") return ({ center: "居中", both: "两端对齐", left: "左对齐", right: "右对齐" } as WordStyle)[v] ?? v;
+        return v;
+      };
+      changes.push(name + " " + display(a) + " → " + display(b));
+    }
+  }
+  return changes.join("、");
+}
+
+function styleText(el: HTMLElement, style?: WordStyle) {
+  if (!style) return;
+  if (style.b) el.style.fontWeight = style.b === "1" ? "bold" : "normal";
+  if (style.i === "1") el.style.fontStyle = "italic";
+  const lines = [];
+  if (style.u && style.u !== "none") lines.push("underline");
+  if (style.strike === "1" || style.dstrike === "1") lines.push("line-through");
+  if (lines.length) el.style.textDecorationLine = lines.join(" ");
+  if (style.u === "double" || style.dstrike === "1") el.style.textDecorationStyle = "double";
+  if (style.vertAlign === "superscript" || style.vertAlign === "subscript") {
+    el.style.verticalAlign = style.vertAlign === "superscript" ? "super" : "sub";
+    el.style.fontSize = ".8em";
+  }
+  if (/^[a-f0-9]{6}$/i.test(style.color)) {
+    el.style.color = `color-mix(in srgb, #${style.color} 45%, currentColor)`;
+  }
+  if (style.highlight && /^[a-z]+$/i.test(style.highlight) && style.highlight !== "none") {
+    el.style.backgroundColor = `color-mix(in srgb, ${style.highlight} 35%, var(--surface))`;
+  }
+}
+
+function formatNote(ops: InlineOp[], paragraph = "") {
+  const changes = new Set([paragraph]);
+  for (const [i, op] of ops.entries()) {
+    if (op.op === "equal") changes.add(formatChanges(op.before, op.after));
+    if (op.op === "insert" && ops[i - 1]?.op === "delete") {
+      changes.add(formatChanges(ops[i - 1].before, op.after));
+    }
+  }
+  changes.delete("");
+  return changes.size ? label("format-note", "格式 · " + [...changes].join("，")) : null;
+}
+
+
 function renderInlineOps(
   ops: InlineOp[],
-  mode: "unified" | "old" | "new",
+  mode: "unified" | "old" | "new" | "clean",
   delSide: "base" | "prev" = "base"
 ): DocumentFragment {
   const frag = document.createDocumentFragment();
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i];
     if (mode === "old" && op.op === "insert") continue;
-    if (mode === "new" && op.op === "delete") continue;
+    if ((mode === "new" || mode === "clean") && op.op === "delete") continue;
 
     // Pair adjacent image delete + insert side-by-side in unified view
     if (mode === "unified" && op.op === "delete") {
@@ -511,8 +588,14 @@ function renderInlineOps(
       }
     }
 
-    if (op.op === "equal") {
+    if (op.op === "equal" || mode === "clean") {
       const span = document.createElement("span");
+      styleText(span, mode === "old" ? op.before : op.after);
+      const changes = mode === "clean" ? "" : formatChanges(op.before, op.after);
+      if (changes) {
+        span.className = "format-change";
+        span.title = changes;
+      }
       appendRichText(span, op.text, mode === "old" ? delSide : "candidate", "equal");
       frag.appendChild(span);
     } else if (op.op === "delete") {
@@ -522,7 +605,10 @@ function renderInlineOps(
       } else {
         const del = document.createElement("del");
         del.className = "op-del";
-        appendRichText(del, op.text, delSide, "delete");
+        const content = document.createElement("span");
+        styleText(content, op.before);
+        appendRichText(content, op.text, delSide, "delete");
+        del.append(content);
         frag.appendChild(del);
       }
     } else if (op.op === "insert") {
@@ -532,7 +618,10 @@ function renderInlineOps(
       } else {
         const ins = document.createElement("ins");
         ins.className = "op-ins";
-        appendRichText(ins, op.text, "candidate", "insert");
+        const content = document.createElement("span");
+        styleText(content, op.after);
+        appendRichText(content, op.text, "candidate", "insert");
+        ins.append(content);
         frag.appendChild(ins);
       }
     }
@@ -593,37 +682,18 @@ function buildHtmlTable(
     if (cell.colspan && cell.colspan > 1) el.colSpan = cell.colspan;
     if (cell.rowspan && cell.rowspan > 1) el.rowSpan = cell.rowspan;
 
-    if (viewMode === "clean") {
-      appendRichText(el, cell.new_text);
+    if (viewMode === "clean" || rowKind === "equal" || !cell.changed) {
+      el.append(renderInlineOps(cell.inline_ops, viewMode === "clean" ? "clean" : sideMode));
       return;
     }
-    if (rowKind === "equal") {
-      appendRichText(el, sideMode === "old" ? cell.old_text : cell.new_text, sideMode === "old" ? "base" : "candidate", "equal");
+    if (rowKind === "insert" || rowKind === "delete") {
+      el.append(renderInlineOps(cell.inline_ops, sideMode));
       return;
     }
-    if (rowKind === "insert") {
-      if (sideMode === "old") return;
-      appendRichText(el, cell.new_text, "candidate", "insert");
-      return;
-    }
-    if (rowKind === "delete") {
-      if (sideMode === "new") return;
-      if (sideMode === "unified") {
-        const del = document.createElement("del");
-        del.className = "op-del";
-        appendRichText(del, cell.old_text, "base", "delete");
-        el.appendChild(del);
-      } else {
-        appendRichText(el, cell.old_text, "base", "delete");
-      }
-      return;
-    }
-    if (cell.changed) {
-      el.classList.add("cell-changed");
-      el.appendChild(renderInlineOps(cell.inline_ops, sideMode, "base"));
-    } else {
-      appendRichText(el, sideMode === "old" ? cell.old_text : cell.new_text, sideMode === "old" ? "base" : "candidate", "equal");
-    }
+    el.classList.add("cell-changed");
+    el.appendChild(renderInlineOps(cell.inline_ops, sideMode, "base"));
+    const note = formatNote(cell.inline_ops);
+    if (note) el.append(note);
   }
 
   if (theadRows.length > 0) {
@@ -726,7 +796,7 @@ function renderTableDiff(h: Hunk, td: TableDiff): HTMLElement {
   }
   wrap.appendChild(bar);
 
-  if (viewMode === "split" && h.kind === "table_modify") {
+  if (viewMode === "split" && (h.kind === "table_modify" || h.kind === "format_or_media")) {
     const grid = document.createElement("div");
     grid.className = "table-split-grid";
 
@@ -763,7 +833,7 @@ function renderDiffBody(h: Hunk): HTMLElement {
     wrap.append(label("removed", h.kind === "delete" ? "候选稿中已删除此段" : "候选稿中已删除此表"));
     return wrap;
   }
-  if (h.table_diff && (baselineMode === "original" || viewMode === "clean")) {
+  if (h.table_diff && (baselineMode === "original" || !h.round_inline_ops?.length || viewMode === "clean")) {
     const td = h.table_diff;
     if (td.schema === "v2" && td.rows && td.rows.length > 0) {
       return renderTableDiff(h, td);
@@ -776,7 +846,8 @@ function renderDiffBody(h: Hunk): HTMLElement {
   if (viewMode === "clean") {
     const text = document.createElement("div");
     text.className = "diff-unified";
-    appendRichText(text, h.new_text);
+    if (h.inline_ops?.length) text.append(renderInlineOps(h.inline_ops, "clean"));
+    else appendRichText(text, h.new_text);
     wrap.append(text);
     return wrap;
   }
@@ -792,6 +863,9 @@ function renderDiffBody(h: Hunk): HTMLElement {
           ...(h.new_text ? [{ op: "insert" as const, text: h.new_text }] : []),
         ];
 
+  const note = formatNote(ops, formatChanges(usePrev ? h.prev_paragraph_format : h.old_paragraph_format, h.new_paragraph_format));
+  if (note) wrap.append(note);
+  else if (h.kind === "format_or_media" && !usePrev) wrap.append(label("format-note", "Word 文档结构或其他格式发生变化"));
   if (viewMode === "split") {
     const grid = document.createElement("div");
     grid.className = "diff-split";
@@ -1124,6 +1198,85 @@ function focusAfterRemoval(before: Hunk[], h: Hunk) {
   focusHunk(next?.id ?? "", !!next);
 }
 
+const rewriteModal = document.getElementById("rewrite-modal") as HTMLDialogElement;
+const rewriteForm = rewriteModal.querySelector("form")!;
+const rewriteText = document.getElementById("rewrite-text") as HTMLTextAreaElement;
+const rewriteError = document.getElementById("rewrite-error")!;
+const rewriteSubmit = rewriteForm.querySelector<HTMLButtonElement>('[type="submit"]')!;
+const rewriteCancel = document.getElementById("rewrite-cancel") as HTMLButtonElement;
+const rewriteReset = document.getElementById("rewrite-reset") as HTMLButtonElement;
+
+function editParagraph(h: Hunk) {
+  const session = currentSession;
+  if (!session?.session_dir || session.status === "finalized" || !h.editable) return;
+  const original = document.getElementById("rewrite-original")!;
+  original.replaceChildren();
+  if (h.old_text) {
+    original.append(label("split-label", "原稿"));
+    appendRichText(original, h.old_text, "base");
+  }
+  const formulas: string[] = [];
+  const initial = h.new_text.replace(/⟨(?:M:[^⟩]*|公式)⟩/g, token => {
+    formulas.push(token);
+    return "【公式" + formulas.length + "】";
+  });
+  document.getElementById("rewrite-title")!.textContent = "重写段落 · " + h.id;
+  document.getElementById("rewrite-hint")!.textContent =
+    (formulas.length ? "请按顺序保留公式标记。" : "") + "替换后此段自动通过，定稿时才写入原文件。";
+  function validate() {
+    const value = rewriteText.value;
+    const tokens = value.match(/【公式\d+】/g) ?? [];
+    rewriteError.textContent = /[\r\n\t]/.test(value) ? "请只输入一个段落，去掉换行和制表符。"
+      : tokens.length !== formulas.length || tokens.some((token, i) => token !== "【公式" + (i + 1) + "】")
+      ? "请按原顺序保留所有公式标记。" : "";
+    rewriteSubmit.disabled = !!rewriteError.textContent || !value.trim() || value === initial;
+  }
+  rewriteText.oninput = validate;
+  rewriteReset.onclick = () => {
+    rewriteText.value = initial;
+    validate();
+    rewriteText.focus();
+  };
+  rewriteCancel.onclick = () => rewriteModal.close();
+  rewriteModal.oncancel = event => { if (rewriteText.disabled) event.preventDefault(); };
+  rewriteText.value = initial;
+  validate();
+  rewriteForm.onsubmit = async event => {
+    event.preventDefault();
+    if (session !== currentSession || rewriteSubmit.disabled) return;
+    const text = rewriteText.value.replace(/【公式(\d+)】/g, (_, index) => formulas[Number(index) - 1]);
+    rewriteSubmit.disabled = rewriteCancel.disabled = rewriteReset.disabled = rewriteText.disabled = true;
+    rewriteSubmit.textContent = "保存中…";
+    try {
+      if (!(await flushAllCommentSaves())) throw new Error("批注未保存，请先保存批注。");
+      const result = await callPanel({ name: "app_rewrite_paragraph", arguments: {
+        session_dir: session.session_dir, hunk_id: h.id, round: session.round, expected_hash: h.cand_xml_hash, text,
+      } });
+      const data = result.structuredContent as { ok: boolean; message?: string; restored?: boolean } | undefined;
+      if (result.isError || !data?.ok) {
+        throw new Error(data?.message || "写入失败，请检查候选稿后重试。");
+      }
+      rewriteModal.close();
+      if (session !== currentSession) return;
+      const before = getVisibleHunks();
+      editingId = "";
+      await loadSession(session.session_dir);
+      if (session === currentSession) return;
+      if (!cards.has(h.id) || cards.get(h.id)?.hidden) focusAfterRemoval(before, h);
+      else jumpTo(h.id);
+      showToast(data.restored ? "该段已恢复原稿" : "已替换候选稿并通过");
+    } catch (error) {
+      rewriteError.textContent = error instanceof Error ? error.message : "未能保存段落。";
+    } finally {
+      rewriteSubmit.disabled = rewriteCancel.disabled = rewriteReset.disabled = rewriteText.disabled = false;
+      rewriteSubmit.textContent = "替换并通过";
+    }
+  };
+  rewriteModal.showModal();
+  rewriteText.focus();
+}
+
+
 function decide(h: Hunk, status: HunkStatus) {
   if (currentSession?.status === "finalized") return;
   const visible = getVisibleHunks();
@@ -1225,8 +1378,11 @@ function render() {
     const meta = document.createElement("div");
     meta.className = "hunk-meta";
     const formula = h.kind === "modify" && /^⟨DM:[^⟩]+⟩$/.test(h.new_text.trim());
-    meta.append(label("hunk-id", h.id), label("kind", formula ? "公式修改" : KIND_LABELS[h.kind] || h.kind));
+    const kind = h.kind === "format_or_media" && h.table_diff ? "表格格式" :
+      h.kind === "format_or_media" && h.editable ? "格式修改" : KIND_LABELS[h.kind] || h.kind;
+    meta.append(label("hunk-id", h.id), label("kind", formula ? "公式修改" : kind));
     if (h.manual_revert_required) meta.append(label("badge warning", "需手工回退"));
+    if (h.rewritten) meta.append(label("badge updated", "作者重写"));
     if (h.unchanged_since_reject) meta.append(label("badge warning", "上轮未改动"));
     if (round >= 2 && h.updated_in_round === round) meta.append(label("badge updated", "本轮更新"));
     header.append(meta, label("decision", ""));
@@ -1262,14 +1418,14 @@ function render() {
       const hDetails = document.createElement("details");
       hDetails.className = "history-drawer";
       const hSum = document.createElement("summary");
-      hSum.textContent = `历史修订记录（${h.history.length} 轮）`;
+      hSum.textContent = `历史修订记录（${h.history.length} 次）`;
       hDetails.appendChild(hSum);
       for (const entry of h.history) {
         const item = document.createElement("div");
         item.className = "history-item";
         const hm = document.createElement("div");
         hm.className = "history-meta";
-        hm.textContent = `第 ${entry.round} 轮修改前意见：${entry.comment || "（无批注）"}`;
+        hm.textContent = entry.rewritten ? `第 ${entry.round} 轮 · 作者重写前` : `第 ${entry.round} 轮修改前意见：${entry.comment || "（无批注）"}`;
         item.appendChild(hm);
         const ht = document.createElement("div");
         ht.style.whiteSpace = "pre-wrap";
@@ -1304,6 +1460,14 @@ function render() {
         btn.addEventListener("click", () => decide(h, status));
         row.append(btn);
       }
+      if (h.editable) {
+        const rewrite = document.createElement("button");
+        rewrite.className = "rewrite-btn";
+        rewrite.title = "重写段落 (E)";
+        rewrite.append(icon("edit"), "重写");
+        rewrite.onclick = () => editParagraph(h);
+        row.append(rewrite);
+      }
       const toggle = document.createElement("button");
       toggle.className = "comment-toggle";
       toggle.title = "批注 (C)";
@@ -1336,6 +1500,7 @@ function render() {
 
 function applyPayload(payload: SessionPayload | undefined) {
   if (!payload) return;
+  if (rewriteModal.open) rewriteModal.close();
   if (payload.session_dir !== currentSession?.session_dir || payload.round !== currentSession?.round) {
     editingId = focusedId = search.value = "";
     activeFilter = "all";
@@ -1566,6 +1731,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "a") decide(h, "approved");
   if (e.key === "r") decide(h, "rejected");
   if (e.key === "u") decide(h, "reverted");
+  if (e.key === "e") editParagraph(h);
   if (e.key === "c") toggleComment(h, true);
 });
 
@@ -1589,6 +1755,7 @@ app.onhostcontextchanged = (params) => {
 };
 
 async function init() {
+  document.querySelector<HTMLLinkElement>('link[rel="icon"]')!.href = document.querySelector<HTMLImageElement>(".project-icon")!.src;
   if (localPanel) return loadSession();
   try {
     await app.connect();

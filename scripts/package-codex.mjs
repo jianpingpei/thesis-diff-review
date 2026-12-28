@@ -16,6 +16,7 @@ await fs.mkdir(path.join(output, ".codex-plugin"), { recursive: true });
 for (const file of [
   "dist/server.cjs",
   "dist/app.html",
+  "assets/icon.png",
   "python/docx_diff_engine.py",
   "skills",
   "requirements.txt",
@@ -40,7 +41,9 @@ await writeJson(".codex-plugin/plugin.json", {
   mcpServers: "./.mcp.json",
   interface: {
     displayName: plugin.displayName,
-    shortDescription: "逐条审阅 Word 论文的文字、公式、表格和插图修改",
+    shortDescription: "审阅 Word 论文的文字、格式、公式、表格和插图，直接重写段落",
+    logo: "./assets/icon.png",
+    composerIcon: "./assets/icon.png",
     defaultPrompt: plugin.suggestedPrompts,
   },
 });

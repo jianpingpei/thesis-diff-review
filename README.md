@@ -1,23 +1,23 @@
-# Thesis Diff Review
+# <img src="assets/icon.png" width="38" alt="" align="absmiddle"> Thesis Diff Review
 
 [![Codex MCP Plugin](https://img.shields.io/badge/Codex-MCP%20Plugin-24292f.svg)](#codex-预编译包)
 [![Antigravity MCP App](https://img.shields.io/badge/Antigravity-MCP%20App-6f42c1.svg)](#antigravity-预编译包)
 [![KaTeX Offline](https://img.shields.io/badge/KaTeX-Offline%20Bundled-2ea44f.svg)](https://katex.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Review DOCX thesis and paper revisions in **Codex** or **Antigravity**. Compare text, Word equations, tables and figures, leave comments, and approve or revert individual changes before saving the final document.
+Review DOCX revisions in **Codex** or **Antigravity**. Compare text, formatting, equations, tables and figures. Rewrite a paragraph, leave a comment, or approve or revert individual changes before saving the final document.
 
-在 **Codex** 或 **Antigravity** 中逐条审阅 Word 论文修改。按章节对照正文、公式、表格和插图，写下批注，再决定通过、退回修改或放弃。已通过的段落在下一轮受到保护，定稿时先备份再写回。
+在 **Codex** 或 **Antigravity** 中逐条审阅 Word 论文修改。按章节对照正文、格式、公式、表格和插图，写下批注，也可以直接重写段落。已通过的段落在下一轮受到保护，定稿时先备份再写回。
 
 | 平台 | 在哪里审阅 | 下载 | 安装说明 |
 | --- | --- | --- | --- |
 | Codex | 内置浏览器或本机浏览器 | [Codex ZIP][codex-zip] | [安装 Codex 插件](#codex-预编译包) |
 | Antigravity | 桌面端侧边栏 | [Antigravity ZIP][antigravity-zip] | [安装 Antigravity 插件](#antigravity-预编译包) |
 
-[v1.3.0 发布说明](https://github.com/jianpingpei/thesis-diff-review/releases/tag/v1.3.0) · [SHA-256 校验文件](https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.3.0/SHA256SUMS.txt)
+[v1.4.0 发布说明](https://github.com/jianpingpei/thesis-diff-review/releases/tag/v1.4.0) · [SHA-256 校验文件](https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.0/SHA256SUMS.txt)
 
-[codex-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.3.0/thesis-diff-review-codex-v1.3.0.zip
-[antigravity-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.3.0/thesis-diff-review-v1.3.0.zip
+[codex-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.0/thesis-diff-review-codex-v1.4.0.zip
+[antigravity-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.0/thesis-diff-review-v1.4.0.zip
 
 <p align="center">
   <img src="assets/preview.png" alt="Thesis Diff Review 面板，显示修改目录、段落差异、公式和表格" width="1100" />
@@ -28,6 +28,11 @@ Review DOCX thesis and paper revisions in **Codex** or **Antigravity**. Compare 
 ---
 
 ## 核心特性 / Features
+
+- **重写段落**　点击「重写」或按 `E`，对照原稿直接编辑候选段落。「替换并通过」会保存到 `candidate.docx`，刷新差异并锁定该段。展开历史修订记录可查看之前的文字。
+  - 一次替换一个段落。未改文字保留原有格式，替换文字沿用被替换位置的格式。含行内公式时按顺序保留 `【公式1】` 等标记。
+  - 表格、整段删除、跨段合并及含书签、域、超链接等复杂结构的段落可通过批注返工。
+- **格式对照**　正文和表格单元格用蓝色标记直接格式的变化，包括加粗、斜体、下划线、删除线和上下标。「分栏」可对照两版，「修改后」隐藏修订标记。字体、字号和段落对齐等变化以文字说明。面板比较文档中的直接格式和样式 ID，未展开 Word 样式继承。
 
 - **字符级红删绿增 & 三线表直渲 / Character & Academic Table Diff**
   - 按章节排列修改项。宽窗口将修改说明、审阅操作和批注放在正文右侧，窄窗口在对应段落下方显示。
@@ -89,7 +94,7 @@ codex mcp get review
 打开新的 Codex 对话，输入「请润色论文摘要，打开 Diff 面板让我逐条审阅」。在浏览器面板审完后，点击「复制返工指令给 Codex」或「复制定稿指令给 Codex」，粘贴回当前对话并发送。若新对话未加载插件，重启 Codex 后再试。
 
 - `open_diff_review` 返回 `review_url`。可用 Codex 内置浏览器或本机浏览器打开。支持原生 MCP Apps 的宿主也可直接加载同一面板。
-- 本机链接只绑定当前会话和轮次。重新打开该会话、执行回退、完成定稿或退出 MCP 进程时旧链接失效，最长有效期为 12 小时。可用 `sync: false` 重新查看。页面只能读取本轮内容和图片、保存审阅决定或批量通过待审项。写回正式稿需由 Codex 调用定稿工具。
+- 本机链接只绑定当前会话和轮次。重新打开该会话、执行回退、完成定稿或退出 MCP 进程时旧链接失效，最长有效期为 12 小时。可用 `sync: false` 重新查看。页面可以读取本轮内容和图片、保存审阅决定、重写候选段落或批量通过待审项。写回正式稿需由 Codex 调用定稿工具。
 - Codex 在 `$CODEX_HOME/thesis-diff-review/` 下记录最近会话，默认位于 `~/.codex/thesis-diff-review/`。审阅文件仍在文档所在项目的 `修订稿/.review_sessions/` 或 `.review_sessions/`。要查看 Antigravity 的历史会话，请指定原有的会话目录。
 - 从源码安装时，请保留本地仓库。更新源码后重新运行 `npm run build:codex` 和 `codex plugin add thesis-diff-review@thesis-tools`。
 
@@ -124,7 +129,7 @@ npm run build
 3. **打开审阅面板**。AI 调用 `open_diff_review`，作者在面板中逐条审阅。每轮编辑后使用 `sync: true`，查看历史用 `sync: false`。
 4. **多轮核对与落盘**：
    - 有“不通过”或“放弃修改”项时，AI 调用 `get_review_feedback` 与 `apply_reverted_hunks` 继续修订，已通过段落自动锁定。
-   - 回退或返工后重新同步差异。全部通过且作者要求定稿时，AI 调用 `finalize_review_session` 校验哈希、备份原稿并写入正式文档。Codex 会先核对候选稿与本轮快照，若返回 `CANDIDATE_CHANGED`，请重新同步审阅。
+   - 回退或返工后重新同步差异。全部通过且作者要求定稿时，AI 调用 `finalize_review_session` 校验哈希、备份原稿并写入正式文档。Codex 会先核对候选稿与本轮快照或作者最后一次重写后的版本。若返回 `CANDIDATE_CHANGED`，请重新同步审阅。
 
 **快速定位**　点击左上角的目录按钮可展开或收起修改目录。先按状态筛选，再按 `/` 搜索编号、章节、正文或批注。按 `Enter` 跳到第一条匹配结果。搜索仅筛选目录，正文仍保留同一状态下的其他修改。
 
@@ -135,6 +140,7 @@ npm run build
 | `j` / `k` | 下一条 / 上一条 |
 | `n` | 跳到下一条待审修改 |
 | `a` / `r` / `u` | 通过 / 不通过并写批注 / 放弃修改 |
+| `e` | 重写当前段落 |
 | `c` | 编辑当前条目的批注 |
 | `Esc` | 退出输入或关闭弹窗 |
 
@@ -153,6 +159,7 @@ npm run build
 | `finalize_review_session` | Model | 校验外部变更后备份原稿并原子覆盖正式文档 |
 | `app_get_session` | App | 前端拉取完整会话与差异数据 |
 | `app_save_decision` | App | 实时保存单条审批状态与批注 |
+| `app_rewrite_paragraph` | App | 校验轮次和段落版本，写入作者改写的候选段落并通过 |
 | `app_batch_approve_remaining` | App | 一键将其余待审项标记为通过 |
 | `app_list_sessions` | App | 列出最近审阅会话 |
 | `app_get_media` | App | 按需提取并缩放 `base` / `candidate` / `prev` 文档中的嵌入图片 |

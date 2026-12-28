@@ -66,7 +66,9 @@ if (katexInlinedCss.includes("url(fonts/")) {
   throw new Error("Unresolved url(fonts/...) left in inlined KaTeX CSS");
 }
 
+const icon = await fs.readFile(path.join(rootDir, "assets", "icon.png"), "base64");
 const inlinedHtml = template
+  .replace("ICON_DATA_URI", "data:image/png;base64," + icon)
   .replace("<!-- INLINE_CSS -->", () => `<style>\n${katexInlinedCss}\n${css}\n</style>`)
   .replace("<!-- INLINE_JS -->", () => `<script>\n${bundledJs}\n</script>`);
 

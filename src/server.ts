@@ -11,7 +11,7 @@ import { createLocalReview } from "./local-review";
 
 const execFileAsync = promisify(execFile);
 
-const UI_RESOURCE_URI = "ui://thesis-diff/app-v4.html";
+const UI_RESOURCE_URI = "ui://thesis-diff/app-v5.html";
 const UI_MIME_TYPE = "text/html;profile=mcp-app";
 const MAX_RECENT_SESSIONS = 20;
 const MAX_PAYLOAD_BYTES = 900 * 1024; // stay safely under 1 MiB
@@ -201,6 +201,8 @@ function compactSessionPayload(session: Record<string, unknown>, counts: ReturnT
     ...trimmed,
     hunks: trimmedHunks.map((h: Record<string, unknown>) => ({
       ...h,
+      editable: h.editable && typeof h.new_text === "string" && h.new_text.length <= 600
+        && Array.isArray(h.inline_ops) && h.inline_ops.length <= 120,
       old_text: typeof h.old_text === "string" ? h.old_text.slice(0, 600) : "",
       new_text: typeof h.new_text === "string" ? h.new_text.slice(0, 600) : "",
       inline_ops: Array.isArray(h.inline_ops) ? h.inline_ops.slice(0, 120) : [],
@@ -219,7 +221,7 @@ function textResult(obj: unknown, isError = false) {
 
 const server = new McpServer({
   name: "thesis-diff-review",
-  version: "1.3.0",
+  version: "1.4.0",
 });
 
 // UI Resource
@@ -526,16 +528,9 @@ server.registerTool(
       if (session.status !== "approved" || session.round < 1) {
         return textResult({ ok: false, error: "UNRESOLVED_HUNKS", message: "请先同步差异并完成本轮审阅。" }, true);
       }
-      // A browser approval only covers the candidate shown in that review round.
-      const [snapshot, candidate] = await Promise.all([
-        fs.readFile(path.join(resolvedDir, "rounds", `round_${session.round}.docx`)),
-        fs.readFile(path.join(resolvedDir, "candidate.docx")),
-      ]);
-      if (!snapshot.equals(candidate)) {
-        return textResult({ ok: false, error: "CANDIDATE_CHANGED", message: "候选稿已变化，请重新同步差异并交由作者审阅。" }, true);
-      }
     }
     const args = ["finalize", "--session-dir", resolvedDir];
+    if (localReview) args.push("--require-snapshot");
     if (backup_dir) args.push("--backup-dir", backup_dir);
     const res = await runPython(args);
     if (!res.ok) return textResult(res, true);
@@ -621,6 +616,26 @@ registerPanelTool(
     const res = await runPython(args);
     if (!res.ok) return textResult(res, true);
     return textResult(res);
+  }
+);
+
+registerPanelTool(
+  "app_rewrite_paragraph",
+  {
+    title: "替换段落并通过（界面内部）",
+    description: "将作者输入的单段文字写入本轮候选稿并锁定该项。",
+    inputSchema: {
+      session_dir: z.string(),
+      hunk_id: z.string(),
+      round: z.number().int().positive(),
+      expected_hash: z.string().regex(/^[a-f0-9]{64}$/),
+      text: z.string().min(1).max(12000),
+    },
+  },
+  async ({ session_dir, hunk_id, round, expected_hash, text }) => {
+    const res = await runPython(["rewrite", "--session-dir", session_dir, "--hunk-id", hunk_id,
+      "--round", String(round), "--expected-hash", expected_hash, `--text=${text}`]);
+    return textResult(res, !res.ok);
   }
 );
 

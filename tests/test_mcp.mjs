@@ -65,12 +65,12 @@ try {
 
   const listRes = await rpc("tools/list");
   const tools = listRes.result?.tools ?? [];
-  assert.equal(tools.length, 10, `Expected 10 tools, got ${tools.length}`);
+  assert.equal(tools.length, 11, `Expected 11 tools, got ${tools.length}`);
 
   const openTool = tools.find((t) => t.name === "open_diff_review");
   assert.ok(openTool);
   const uri = openTool._meta?.ui?.resourceUri;
-  assert.equal(uri, "ui://thesis-diff/app-v4.html");
+  assert.equal(uri, "ui://thesis-diff/app-v5.html");
   assert.equal(openTool._meta?.["openai/ui"]?.entrypoints[0].type, "thread");
   const ep = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0];
   assert.equal(ep?.type, "aux_pane");
@@ -117,17 +117,32 @@ try {
   assert.ok(!mediaRes.result?.isError);
   assert.ok(mediaRes.result?.structuredContent?.data_uri?.startsWith("data:image/png;base64,"));
 
-  if (codex) {
-    const call = async (name, params = {}) =>
-      (await rpc("tools/call", { name, arguments: { session_dir: sessionDir, ...params } })).result.structuredContent;
-    const candidate = prepRes.result.structuredContent.candidate_path;
-    execFileSync("python", ["-c", `import sys
+  const call = async (name, params = {}) =>
+    (await rpc("tools/call", { name, arguments: { session_dir: sessionDir, ...params } })).result.structuredContent;
+  const candidate = prepRes.result.structuredContent.candidate_path;
+  execFileSync("python", ["-c", `import sys
 sys.path.insert(0, sys.argv[1])
-from test_engine import modify_docx, W, Path
-modify_docx(Path(sys.argv[2]), lambda b: next(t for t in b.iter(W + "t") if t.text == "25%").__setattr__("text", "20%"))`,
-      path.join(pluginRoot, "tests"), candidate]);
-    const review = await call("open_diff_review", { sync: true });
-    assert.equal(review.counts.pending, 1);
+from test_engine import modify_docx, make_run, W, Path, etree
+def edit(body):
+    first = body[2].find(W + 'r/' + W + 't')
+    suffix = make_run(first.text[7:])
+    first.text = first.text[:7]
+    props = etree.Element(W + 'rPr')
+    etree.SubElement(props, W + 'b')
+    suffix.insert(0, props)
+    body[2].append(suffix)
+    next(t for t in body.iter(W + 't') if t.text == '25%').text = '20%'
+modify_docx(Path(sys.argv[2]), edit)`,
+    path.join(pluginRoot, "tests"), candidate]);
+  const review = await call("open_diff_review", { sync: true });
+  assert.equal(review.counts.pending, 2);
+  const [para, table] = (await call("app_get_session")).hunks;
+  assert.equal(para.old_text, para.new_text);
+  assert.equal(para.inline_ops[1].after.b, "1");
+  assert.equal(para.inline_ops[1].text, para.new_text.slice(7));
+  assert.equal(table.editable, false);
+  const edit = { hunk_id: para.id, round: review.round, expected_hash: para.cand_xml_hash, text: para.new_text + "作者补写。" };
+  if (codex) {
     const url = new URL(review.review_url);
     assert.equal(url.hostname, "127.0.0.1");
     assert.equal(await (await fetch(url)).text(), content.text);
@@ -141,9 +156,19 @@ modify_docx(Path(sys.argv[2]), lambda b: next(t for t in b.iter(W + "t") if t.te
     assert.equal((await panel("app_get_session", { session_dir: tmpDir })).status, 403);
     const data = (await (await panel("app_get_session")).json()).structuredContent;
     assert.equal(data.recent_sessions, undefined);
-    await panel("app_save_decision", { hunk_id: data.hunks[0].id, status: "rejected", comment: "核对表格" });
+    await panel("app_save_decision", { hunk_id: table.id, status: "rejected", comment: "核对表格" });
     assert.equal((await call("get_review_feedback")).rejected[0].comment, "核对表格");
-    await panel("app_save_decision", { hunk_id: data.hunks[0].id, status: "approved" });
+    const snapshot = fs.readFileSync(candidate);
+    fs.appendFileSync(candidate, "unreviewed");
+    assert.equal((await (await panel("app_rewrite_paragraph", edit)).json()).structuredContent.error, "CANDIDATE_CHANGED");
+    fs.writeFileSync(candidate, snapshot);
+    assert.ok((await (await panel("app_rewrite_paragraph", edit)).json()).structuredContent.ok);
+    const [author, other] = (await (await panel("app_get_session")).json()).structuredContent.hunks;
+    assert.equal(author.new_text, edit.text);
+    assert.equal(author.status, "approved");
+    assert.equal(author.inline_ops.at(-1).after.b, "1");
+    assert.equal(other.comment, "核对表格");
+    await panel("app_save_decision", { hunk_id: table.id, status: "approved" });
     const approved = fs.readFileSync(candidate);
     fs.appendFileSync(candidate, "unreviewed");
     assert.equal((await call("finalize_review_session")).error, "CANDIDATE_CHANGED");
@@ -156,6 +181,9 @@ modify_docx(Path(sys.argv[2]), lambda b: next(t for t in b.iter(W + "t") if t.te
     assert.equal((await call("open_diff_review", { sync: true })).error, "SESSION_FINALIZED");
   } else {
     assert.equal(openRes.result.structuredContent.review_url, undefined);
+    assert.ok((await call("app_rewrite_paragraph", edit)).ok);
+    assert.equal((await call("open_diff_review", { sync: true })).counts.approved, 1);
+    assert.equal((await call("app_get_session")).hunks[0].new_text, edit.text);
   }
   console.log(codex ? "ALL CODEX REVIEW TESTS PASSED" : "ALL MCP SMOKE TESTS PASSED");
 } finally {

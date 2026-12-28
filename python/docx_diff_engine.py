@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,7 @@ CHAPTER_RE = re.compile(r"^第\s*\d+\s*章")
 SECTION_RE = re.compile(r"^(\d+\.\d+(?:\.\d+){0,2})\s+")
 TOKEN_RE = re.compile(r"⟨[^⟩]+⟩|[A-Za-z0-9_.\-%/+]+|[\u4e00-\u9fff]|[^\s]|\s+")
 MATH_FORMAT_VERSION = "latex_v1"
-RENDER_FORMAT_VERSION = "rich_v2"
+RENDER_FORMAT_VERSION = "rich_v3"
 EQ_NUM_ONLY_RE = re.compile(r"^\s*[（(]?\s*\d+-\d+[a-zA-Z]?\s*[）)]?\s*$")
 
 UNICODE_TO_LATEX: dict[str, str] = {
@@ -693,30 +694,65 @@ def format_media_placeholder(el: etree._Element, rels: dict[str, str], media_has
     return "⟨图: embedded⟩"
 
 
-def extract_inline_text(el: etree._Element, rels: dict[str, str], media_hashes: dict[str, str]) -> str:
+def run_style(run: etree._Element) -> dict[str, str]:
+    props = run.find(f"{W}rPr")
+    style = {}
+    if props is None:
+        return style
+    for name in ("b", "i", "strike", "dstrike", "u", "vertAlign", "color", "highlight", "sz", "rStyle"):
+        prop = props.find(W + name)
+        if prop is None:
+            continue
+        val = prop.get(W + "val", "1")
+        if name in ("b", "i", "strike", "dstrike"):
+            val = "0" if val.lower() in ("0", "false", "off") else "1"
+        style[name] = val
+    fonts = props.find(W + "rFonts")
+    if fonts is not None:
+        for name in ("ascii", "eastAsia", "hAnsi"):
+            if fonts.get(W + name):
+                style[name] = fonts.get(W + name)
+    return style
+
+
+def extract_inline_text(el: etree._Element, rels: dict[str, str], media_hashes: dict[str, str],
+                        styles: list | None = None) -> str:
     parts: list[str] = []
     standalone_eq = _is_standalone_equation_paragraph(el)
+    length = 0
+
+    def append(text: str, style=None):
+        nonlocal length
+        if style:
+            if styles and styles[-1][1] == length and styles[-1][2] == style:
+                styles[-1] = (styles[-1][0], length + len(text), style)
+            else:
+                styles.append((length, length + len(text), style))
+        parts.append(text)
+        length += len(text)
 
     def walk(node: etree._Element) -> None:
         tag = node.tag
+        if tag in (W + "pPr", W + "rPr"):
+            return
         if tag == f"{M}oMathPara":
-            parts.append(format_math_element(node, display=True))
+            append(format_math_element(node, display=True))
             return
         if tag == f"{M}oMath":
-            parts.append(format_math_element(node, display=standalone_eq))
+            append(format_math_element(node, display=standalone_eq))
             return
         if tag in (f"{W}drawing", f"{W}object"):
-            parts.append(format_media_placeholder(node, rels, media_hashes))
+            append(format_media_placeholder(node, rels, media_hashes))
             return
         if tag == f"{W}t":
             if node.text:
-                parts.append(node.text)
+                append(node.text, run_style(node.getparent()) if styles is not None else None)
             return
         if tag == f"{W}tab":
-            parts.append("    ")
+            append("    ")
             return
         if tag == f"{W}br":
-            parts.append("\n")
+            append("\n")
             return
         if tag == f"{W}del":
             # Ignore tracked deletions in plain reading extraction
@@ -757,6 +793,56 @@ def detect_heading_level(p_el: etree._Element, text: str, heading_styles: dict[s
     return None
 
 
+def editable_segments(p: etree._Element):
+    """Only edit plain text runs. Inline equations separate independently editable spans."""
+    if p.tag != W + "p" or (p.find(M + "oMath") is not None and _is_standalone_equation_paragraph(p)):
+        return None
+    groups = [[]]
+    for child in p:
+        if child.tag == W + "pPr":
+            continue
+        if child.tag == M + "oMath":
+            groups.append([])
+        elif child.tag == W + "r" and all(n.tag in (W + "rPr", W + "t") for n in child):
+            groups[-1].extend(child.findall(W + "t"))
+        else:
+            return None
+    return groups if any(groups) else None
+
+
+def replace_paragraph(p: etree._Element, text: str) -> None:
+    groups = editable_segments(p)
+    tokens = [format_math_element(eq) for eq in p.findall(M + "oMath")]
+    pieces = re.split(r"(⟨[^⟩]*⟩)", text)
+    if groups is None or pieces[1::2] != tokens:
+        raise ValueError("请按原顺序保留所有公式标记。")
+    for nodes, replacement in zip(groups, pieces[::2]):
+        if not nodes:
+            if replacement:
+                raise ValueError("公式之间没有正文可替换，请保留原有公式位置。")
+            continue
+        original = "".join(n.text or "" for n in nodes)
+        if original == replacement:
+            continue
+        # Keep unchanged characters in their own runs. New text inherits the replaced
+        # run, or the preceding run for an insertion at a formatting boundary.
+        owners = [idx for idx, n in enumerate(nodes) for _ in n.text or ""]
+        values = [""] * len(nodes)
+        for op, a, b, c, d in difflib.SequenceMatcher(None, original, replacement, autojunk=False).get_opcodes():
+            if op == "equal":
+                for i in range(a, b):
+                    values[owners[i]] += original[i]
+            elif op != "delete":
+                index = a if op == "replace" else max(0, a - 1)
+                values[owners[index] if owners else 0] += replacement[c:d]
+        for node, value in zip(nodes, values):
+            if value != (node.text or ""):
+                node.text = value
+                if value.strip() != value:
+                    node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+
+
+
 def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Parse direct <w:body> children (excluding <w:sectPr>) into structured blocks."""
     blocks: list[dict[str, Any]] = []
@@ -777,7 +863,8 @@ def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, 
         if child.tag == f"{W}sectPr":
             continue
         if child.tag == f"{W}p":
-            text = extract_inline_text(child, rels, media_hashes)
+            styles = []
+            text = extract_inline_text(child, rels, media_hashes, styles)
             lvl = detect_heading_level(child, text, heading_styles)
             if lvl is not None:
                 heading_stack[lvl - 1] = text.strip()
@@ -790,6 +877,9 @@ def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                     "body_idx": body_idx,
                     "tag": "p",
                     "text": text,
+                    "styles": styles,
+                    "editable": editable_segments(child) is not None,
+                    "paragraph_format": paragraph_format(child),
                     "rows": None,
                     "table_title": "",
                     "section": section,
@@ -861,19 +951,58 @@ def tokenize(text: str) -> list[str]:
     return TOKEN_RE.findall(text)
 
 
-def compute_inline_diff(old_text: str, new_text: str) -> list[dict[str, str]]:
+def paragraph_format(p: etree._Element) -> dict[str, str]:
+    props = p.find(W + "pPr")
+    result = {}
+    if props is not None:
+        for name in ("pStyle", "jc", "spacing", "ind"):
+            prop = props.find(W + name)
+            if prop is not None:
+                for key, value in prop.items():
+                    result[name + "." + etree.QName(key).localname] = value
+    return result
+
+
+def style_map(text: str, ranges: list) -> list:
+    chars = [None] * len(text)
+    for start, end, style in ranges:
+        chars[start:end] = [style] * (end - start)
+    return chars
+
+
+def compute_inline_diff(old_text: str, new_text: str, old_styles=(), new_styles=()) -> list[dict[str, Any]]:
     old_toks = tokenize(old_text)
     new_toks = tokenize(new_text)
     sm = difflib.SequenceMatcher(None, old_toks, new_toks, autojunk=False)
-    ops: list[dict[str, str]] = []
+    ops = []
+    before = style_map(old_text, old_styles)
+    after = style_map(new_text, new_styles)
+    old_pos = new_pos = 0
 
     def push(op: str, text: str) -> None:
-        if not text:
+        nonlocal old_pos, new_pos
+        if not old_styles and not new_styles:
+            if text:
+                ops.append({"op": op, "text": text})
             return
-        if ops and ops[-1]["op"] == op:
-            ops[-1]["text"] += text
-        else:
-            ops.append({"op": op, "text": text})
+        start = 0
+        for index in range(len(text)):
+            left = before[old_pos] if op != "insert" else None
+            right = after[new_pos] if op != "delete" else None
+            old_pos += op != "insert"
+            new_pos += op != "delete"
+            if not ops or ops[-1]["op"] != op or ops[-1].get("before") != left or ops[-1].get("after") != right:
+                if index:
+                    ops[-1]["text"] += text[start:index]
+                start = index
+                item = {"op": op, "text": ""}
+                if left:
+                    item["before"] = left
+                if right:
+                    item["after"] = right
+                ops.append(item)
+        if text:
+            ops[-1]["text"] += text[start:]
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
@@ -916,11 +1045,22 @@ def parse_table_structure(
                         colspan = max(1, int(raw_val))
 
             vmerge_el = tc_pr.find(f"{W}vMerge") if tc_pr is not None else None
-            cell_paras = [
-                extract_inline_text(p, rels, media_hashes).strip()
-                for p in tc.findall(f"{W}p")
-            ]
-            cell_text = "\n".join(cp for cp in cell_paras if cp)
+            cell_text = ""
+            cell_styles = []
+            for p in tc.findall(W + "p"):
+                spans = []
+                line = extract_inline_text(p, rels, media_hashes, spans)
+                if not line.strip():
+                    continue
+                if cell_text:
+                    cell_text += "\n"
+                offset = len(cell_text)
+                cell_text += line.strip()
+                shift = offset - (len(line) - len(line.lstrip()))
+                for start, end, style in spans:
+                    a, b = max(offset, shift + start), min(len(cell_text), shift + end)
+                    if a < b:
+                        cell_styles.append((a, b, style))
 
             vmerge_continue = False
             if vmerge_el is not None:
@@ -959,6 +1099,7 @@ def parse_table_structure(
                     "text": cell_text,
                 }
 
+            cell_obj["styles"] = cell_styles
             plain_cells.append(cell_text)
             rich_cells.append(cell_obj)
             grid_col += colspan
@@ -986,8 +1127,8 @@ def detect_layout_grid_table(tbl_el: etree._Element, flat_text: str, table_title
     return False
 
 
-def _rich_row_key(row_obj: dict[str, Any]) -> str:
-    return "\x1f".join(c.get("text", "") for c in row_obj.get("cells", []))
+def _rich_row_key(row_obj: dict[str, Any]) -> tuple:
+    return tuple((c["text"], json.dumps(c.get("styles", []), sort_keys=True)) for c in row_obj["cells"])
 
 
 def compute_table_diff(
@@ -1009,7 +1150,8 @@ def compute_table_diff(
             old_t = txt if kind in ("equal", "delete") else ""
             new_t = txt if kind in ("equal", "insert") else ""
             changed = kind != "equal"
-            ops = [{"op": "equal", "text": txt}] if kind == "equal" else compute_inline_diff(old_t, new_t)
+            styles = c.get("styles", [])
+            ops = compute_inline_diff(old_t, new_t, styles if old_t else [], styles if new_t else [])
             out.append(
                 {
                     "col_idx": c.get("col_idx", 0),
@@ -1079,7 +1221,9 @@ def compute_table_diff(
                     nc = n_cells[idx] if idx < len(n_cells) else None
                     ov = oc.get("text", "") if oc else ""
                     nv = nc.get("text", "") if nc else ""
-                    changed = ov != nv
+                    old_styles = (oc or {}).get("styles", [])
+                    new_styles = (nc or {}).get("styles", [])
+                    changed = ov != nv or old_styles != new_styles
                     base_c = nc or oc or {}
                     cells.append(
                         {
@@ -1090,7 +1234,7 @@ def compute_table_diff(
                             "old_text": ov,
                             "new_text": nv,
                             "changed": changed,
-                            "inline_ops": compute_inline_diff(ov, nv) if changed else [{"op": "equal", "text": ov}],
+                            "inline_ops": compute_inline_diff(ov, nv, old_styles, new_styles),
                         }
                     )
                 entry = {
@@ -1241,6 +1385,8 @@ def build_raw_hunks(base_blocks: list[dict[str, Any]], cand_blocks: list[dict[st
             or base_bms != cand_bms
             or base_media != cand_media
         )
+        before = b_slice[0] if len(b_slice) == 1 else {}
+        after = c_slice[0] if len(c_slice) == 1 else {}
         raw.append(
             {
                 "kind": kind,
@@ -1254,7 +1400,10 @@ def build_raw_hunks(base_blocks: list[dict[str, Any]], cand_blocks: list[dict[st
                 "new_text": new_text,
                 "base_xml_hash": combined_xml_hash(b_slice),
                 "cand_xml_hash": combined_xml_hash(c_slice),
-                "inline_ops": compute_inline_diff(old_text, new_text),
+                "inline_ops": compute_inline_diff(old_text, new_text, before.get("styles", []), after.get("styles", [])),
+                "editable": bool(after.get("editable") and len(b_slice) <= 1 and before.get("tag", "p") == "p"),
+                "old_paragraph_format": before.get("paragraph_format", {}),
+                "new_paragraph_format": after.get("paragraph_format", {}),
                 "table_diff": table_diff,
                 "context_before": context_text(cand_blocks if c_slice else base_blocks, j1 if c_slice else i1, -1),
                 "context_after": context_text(cand_blocks if c_slice else base_blocks, (j2 - 1) if c_slice else (i2 - 1), 1),
@@ -1440,6 +1589,9 @@ def upgrade_session_math_if_needed(session: dict[str, Any], session_file: Path) 
         "old_text",
         "new_text",
         "inline_ops",
+        "editable",
+        "old_paragraph_format",
+        "new_paragraph_format",
         "table_diff",
         "context_before",
         "context_after",
@@ -1556,6 +1708,26 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     emit({"ok": True, "session": session})
 
 
+def previous_diff(previous: dict, current: dict, *, keep_baseline: bool = False) -> list:
+    def ranges(ops, old=False):
+        spans = []
+        pos = 0
+        for op in ops:
+            if op["op"] == ("insert" if old else "delete"):
+                continue
+            end = pos + len(op["text"])
+            style = op.get("before" if old else "after")
+            if style:
+                spans.append((pos, end, style))
+            pos = end
+        return spans
+
+    text = previous["prev_round_text"] if keep_baseline else previous["new_text"]
+    ops = previous["round_inline_ops"] if keep_baseline else previous["inline_ops"]
+    return compute_inline_diff(text, current["new_text"], ranges(ops, keep_baseline), ranges(current["inline_ops"]))
+
+
+
 def cmd_sync(args: argparse.Namespace) -> None:
     session_dir = Path(args.session_dir).expanduser().resolve()
     session_file = session_dir / "session.json"
@@ -1648,6 +1820,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
             comment = ph.get("comment", "")
             last_comment = ph.get("last_comment", "")
             prev_round_text = ph.get("prev_round_text")
+            prev_format = ph.get("prev_paragraph_format")
             round_inline_ops = ph.get("round_inline_ops")
             unchanged_since_reject = False
             updated_in_round = ph.get("updated_in_round")
@@ -1662,7 +1835,8 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 if raw["cand_xml_hash"] != ph.get("cand_xml_hash"):
                     status = "pending"
                     prev_round_text = ph.get("new_text", "")
-                    round_inline_ops = compute_inline_diff(prev_round_text, raw["new_text"])
+                    prev_format = ph.get("new_paragraph_format")
+                    round_inline_ops = previous_diff(ph, raw)
                     history.append(
                         {
                             "round": new_round,
@@ -1683,7 +1857,8 @@ def cmd_sync(args: argparse.Namespace) -> None:
             else:
                 if raw["cand_xml_hash"] != ph.get("cand_xml_hash"):
                     prev_round_text = ph.get("new_text", "")
-                    round_inline_ops = compute_inline_diff(prev_round_text, raw["new_text"])
+                    prev_format = ph.get("new_paragraph_format")
+                    round_inline_ops = previous_diff(ph, raw)
                     updated_in_round = new_round
         else:
             hunk_id = f"H-{next_num:02d}"
@@ -1692,6 +1867,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
             comment = ""
             last_comment = ""
             prev_round_text = None
+            prev_format = None
             round_inline_ops = None
             history = []
             unchanged_since_reject = False
@@ -1714,6 +1890,8 @@ def cmd_sync(args: argparse.Namespace) -> None:
             "updated_in_round": updated_in_round,
             "approved_xml_hash": approved_xml_hash,
             "manual_revert_required": manual_revert_required,
+            "prev_paragraph_format": prev_format,
+            "rewritten": bool(ph and ph.get("rewritten") and ph["cand_xml_hash"] == raw["cand_xml_hash"]),
         }
         new_hunks.append(hunk_obj)
 
@@ -1745,6 +1923,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     counts = compute_counts(new_hunks)
     ts = now_iso()
     session["round"] = new_round
+    session.pop("rewritten_sha256", None)
     session["math_format"] = MATH_FORMAT_VERSION
     session["render_format"] = RENDER_FORMAT_VERSION
     session["updated_at"] = ts
@@ -1789,6 +1968,99 @@ def cmd_sync(args: argparse.Namespace) -> None:
             ],
         }
     )
+
+
+def reviewed_hash(session_dir: Path, session: dict) -> str:
+    return session.get("rewritten_sha256") or sha256_file(session_dir / "rounds" / f"round_{session['round']}.docx")
+
+
+def cmd_rewrite(args: argparse.Namespace) -> None:
+    session_dir = Path(args.session_dir).expanduser().resolve()
+    session_file = session_dir / "session.json"
+    initial_state = session_file.read_bytes()
+    session = json.loads(initial_state)
+    if session["status"] == "finalized":
+        emit({"ok": False, "error": "SESSION_FINALIZED", "message": "已定稿，无法替换。"}, 1)
+    target = next((h for h in session["hunks"] if h["id"] == args.hunk_id), None)
+    if not target or args.round != session["round"] or target["cand_xml_hash"] != args.expected_hash:
+        emit({"ok": False, "error": "STALE_HUNK", "message": "段落已更新，请刷新面板后重试。"}, 1)
+    text = args.text
+    if not target.get("editable") or not text.strip() or re.search(r"[\x00-\x1f]", text) or text == target["new_text"]:
+        emit({"ok": False, "error": "INVALID_REWRITE", "message": "请输入修改后的单段正文。"}, 1)
+    candidate = session_dir / "candidate.docx"
+    expected = reviewed_hash(session_dir, session)
+    original = candidate.read_bytes()
+    changed = {"ok": False, "error": "CANDIDATE_CHANGED", "message": "候选稿已变化，请重新同步后再编辑。"}
+    if sha256_bytes(original) != expected:
+        emit(changed, 1)
+
+    with tempfile.TemporaryDirectory(dir=session_dir) as work:
+        edited = Path(work) / "candidate.docx"
+        with zipfile.ZipFile(io.BytesIO(original)) as src:
+            doc = etree.fromstring(src.read("word/document.xml"))
+            body = doc.find(W + "body")
+            start, end = target["cand_range"]
+            if end != start + 1 or body is None or not 0 <= start < len(body):
+                emit(changed, 1)
+            try:
+                replace_paragraph(body[start], text)
+            except ValueError as exc:
+                emit({"ok": False, "error": "INVALID_REWRITE", "message": str(exc)}, 1)
+            with zipfile.ZipFile(edited, "w") as dst:
+                for entry in src.infolist():
+                    data = (etree.tostring(doc, xml_declaration=True, encoding="UTF-8", standalone="yes")
+                            if entry.filename == "word/document.xml" else src.read(entry))
+                    dst.writestr(entry, data)
+
+        base, _ = parse_docx_blocks(session_dir / "base.docx")
+        blocks, _ = parse_docx_blocks(edited)
+        block = blocks[target["cand_block_range"][0]]
+        if block["text"] != text or block["body_idx"] != start:
+            emit({"ok": False, "error": "INVALID_REWRITE", "message": "请保留正文和公式的原有结构。"}, 1)
+        # A rewrite must never transfer a decision to a different paragraph.
+        def key(h):
+            return tuple(h["base_range"]), tuple(h["cand_range"])
+
+        refreshed = {key(h): h for h in build_raw_hunks(base, blocks)}
+        updated = refreshed.pop(key(target), None)
+        for h in session["hunks"]:
+            if h is target:
+                continue
+            raw = refreshed.pop(key(h), None)
+            if not raw or h["cand_xml_hash"] != raw["cand_xml_hash"] or h["base_xml_hash"] != raw["base_xml_hash"]:
+                emit(changed, 1)
+            h.update(raw)
+        if refreshed or (not updated and text != target["old_text"]):
+            emit({"ok": False, "error": "ALIGNMENT_CHANGED", "message": "替换会改变相邻段落的对应关系，请通过批注返工。"}, 1)
+
+        now = now_iso()
+        if updated:
+            target["history"].append({"round": args.round, "prev_text": target["new_text"], "new_text": text,
+                                      "comment": target["comment"], "recorded_at": now, "rewritten": True})
+            if target.get("round_inline_ops"):
+                target["round_inline_ops"] = previous_diff(target, updated, keep_baseline=True)
+            target.update(updated)
+            target.update(status="approved", approved_xml_hash=updated["cand_xml_hash"], rewritten=True,
+                          decided_at=now, unchanged_since_reject=False, manual_revert_required=False, ai_reason="")
+        else:
+            session["hunks"].remove(target)
+        session["status"] = "approved" if all(h["status"] == "approved" for h in session["hunks"]) else "in_review"
+        session["updated_at"] = now
+        session["rewritten_sha256"] = sha256_file(edited)
+        if sha256_file(candidate) != expected or session_file.read_bytes() != initial_state:
+            emit(changed, 1)
+        try:
+            os.replace(edited, candidate)
+            try:
+                atomic_write_json(session_file, session)
+            except OSError:
+                edited.write_bytes(original)
+                os.replace(edited, candidate)
+                raise
+        except OSError:
+            emit({"ok": False, "error": "WRITE_FAILED", "message": "无法保存，请关闭占用候选稿的程序后重试。"}, 1)
+    emit({"ok": True, "restored": not updated})
+
 
 
 def cmd_set_decision(args: argparse.Namespace) -> None:
@@ -2012,6 +2284,10 @@ def cmd_finalize(args: argparse.Namespace) -> None:
         emit({"ok": False, "error": "SESSION_NOT_FOUND"}, exit_code=1)
 
     session = load_json(session_file)
+    if (args.require_snapshot or session.get("rewritten_sha256")) and (
+        sha256_file(session_dir / "candidate.docx") != reviewed_hash(session_dir, session)
+    ):
+        emit({"ok": False, "error": "CANDIDATE_CHANGED", "message": "候选稿已变化，请重新同步差异并交由作者审阅。"}, 1)
     counts = compute_counts(session.get("hunks", []))
     if counts["pending"] > 0 or counts["rejected"] > 0:
         emit(
@@ -2264,6 +2540,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--status", required=True, choices=["pending", "approved", "rejected", "reverted"])
     p_dec.add_argument("--comment", default=None)
 
+    p_edit = sub.add_parser("rewrite")
+    p_edit.add_argument("--session-dir", required=True)
+    p_edit.add_argument("--hunk-id", required=True)
+    p_edit.add_argument("--round", type=int, required=True)
+    p_edit.add_argument("--expected-hash", required=True)
+    p_edit.add_argument("--text", required=True)
+
     p_batch = sub.add_parser("batch-approve")
     p_batch.add_argument("--session-dir", required=True)
     p_batch.add_argument("--only-pending", action="store_true")
@@ -2274,6 +2557,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin = sub.add_parser("finalize")
     p_fin.add_argument("--session-dir", required=True)
     p_fin.add_argument("--backup-dir", default=None)
+    p_fin.add_argument("--require-snapshot", action="store_true")
 
     p_get = sub.add_parser("get-session")
     p_get.add_argument("--session-dir", required=True)
@@ -2294,6 +2578,7 @@ def main() -> None:
         "prepare": cmd_prepare,
         "sync": cmd_sync,
         "set-decision": cmd_set_decision,
+        "rewrite": cmd_rewrite,
         "batch-approve": cmd_batch_approve,
         "apply-reverts": cmd_apply_reverts,
         "finalize": cmd_finalize,

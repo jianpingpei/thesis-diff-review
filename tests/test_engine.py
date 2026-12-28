@@ -379,11 +379,22 @@ def main() -> None:
         assert hm2["round_inline_ops"]
         assert len(hm2["history"]) == 1
 
-        # 6. Approve remaining and finalize
-        run_engine(["set-decision", "--session-dir", str(session_dir), "--hunk-id", h_math["id"], "--status", "approved"])
+        # 6. Rewrite around inline equations and finalize without losing OMML.
+        rewrite = ["rewrite", "--session-dir", str(session_dir), "--round", "2",
+                   "--hunk-id", hm2["id"], "--expected-hash", hm2["cand_xml_hash"]]
+        before = cand.read_bytes()
+        assert run_engine(rewrite + ["--text=遗漏公式"], expect_ok=False)["error"] == "INVALID_REWRITE"
+        assert cand.read_bytes() == before
+        revised = hm2["new_text"].replace("满足预设收敛误差界", "符合作者设定的误差上界")
+        run_engine(rewrite + ["--text=" + revised])
+        assert run_engine(rewrite + ["--text=过期编辑"], expect_ok=False)["error"] == "STALE_HUNK"
+        assert eng.parse_docx_blocks(cand)[0][3]["text"] == revised
+        assert not any(b["text"] == revised for b in eng.parse_docx_blocks(target_docx)[0])
         fin = run_engine(["finalize", "--session-dir", str(session_dir)])
         assert Path(fin["backup_path"]).exists()
         assert count_omath(target_docx) == orig_omath
+        assert eng.parse_docx_blocks(target_docx)[0][3]["text"] == revised
+        assert run_engine(rewrite + ["--text=定稿后编辑"], expect_ok=False)["error"] == "SESSION_FINALIZED"
 
         # Finalized session rejects mutations
         err_dec = run_engine(["set-decision", "--session-dir", str(session_dir), "--hunk-id", h_plain["id"], "--status", "rejected"], expect_ok=False)
@@ -438,7 +449,7 @@ def main() -> None:
 
         run_engine(["sync", "--session-dir", str(sdir3), "--round-summary=图片与表格测试"])
         sess3 = run_engine(["get-session", "--session-dir", str(sdir3)])["session"]
-        assert sess3["render_format"] == "rich_v2"
+        assert sess3["render_format"] == "rich_v3"
         assert any(h["kind"] == "table_insert" and h["table_diff"]["schema"] == "v2" for h in sess3["hunks"])
         assert any("⟨IMG:word/media/image1.png#" in h["old_text"] and "⟨IMG:word/media/image1.png#" in h["new_text"] for h in sess3["hunks"])
 

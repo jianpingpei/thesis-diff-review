@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>论文 Diff 审阅</title>
+  <link rel="icon" />
   <!-- INLINE_CSS -->
 </head>
 <body>
@@ -18,11 +19,13 @@
       <g id="i-undo"><path d="M9 4 3 10l6 6M4 10h10a7 7 0 0 1 7 7v2"/></g>
       <g id="i-comment"><path d="M9 18H6l-3 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H9Z"/><path d="M8 8.5h8M8 12.5h5"/></g>
       <g id="i-chevron"><path d="m9 6 6 6-6 6"/></g>
+      <g id="i-edit"><path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/></g>
     </defs>
   </svg>
   <div id="app" class="app-shell">
     <header class="masthead">
       <button id="show-outline" aria-label="修改目录" aria-controls="outline" title="修改目录"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-outline"/></svg></button>
+      <img class="project-icon" src="ICON_DATA_URI" alt="Thesis Diff Review" width="32" height="32" />
       <div class="title-group">
         <div class="title-line">
           <h1 id="session-title">论文 Diff 审阅</h1>
@@ -96,9 +99,27 @@
         <span>通过</span><kbd>A</kbd>
         <span>不通过并写批注</span><kbd>R</kbd>
         <span>放弃修改</span><kbd>U</kbd>
+        <span>重写段落</span><kbd>E</kbd>
         <span>编辑批注</span><kbd>C</kbd>
         <span>搜索修改目录</span><kbd>/</kbd>
         <span>退出输入或关闭预览</span><kbd>Esc</kbd>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="rewrite-modal" aria-labelledby="rewrite-title">
+    <form>
+      <div class="dialog-head">
+        <strong id="rewrite-title">重写段落</strong>
+        <button type="button" id="rewrite-cancel" aria-label="取消重写"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+      <div id="rewrite-original"></div>
+      <label for="rewrite-text">我的改写</label>
+      <textarea id="rewrite-text" rows="6" maxlength="12000" required autofocus></textarea>
+      <p id="rewrite-hint"></p>
+      <div role="alert" id="rewrite-error"></div>
+      <div class="dialog-buttons">
+        <button type="button" class="btn" id="rewrite-reset">恢复候选稿</button>
+        <button type="submit" class="btn primary">替换并通过</button>
       </div>
     </form>
   </dialog>
