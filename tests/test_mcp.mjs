@@ -70,7 +70,7 @@ try {
   const openTool = tools.find((t) => t.name === "open_diff_review");
   assert.ok(openTool);
   const uri = openTool._meta?.ui?.resourceUri;
-  assert.equal(uri, "ui://thesis-diff/app-v5.html");
+  assert.equal(uri, "ui://thesis-diff/app-v6.html");
   assert.equal(openTool._meta?.["openai/ui"]?.entrypoints[0].type, "thread");
   const ep = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0];
   assert.equal(ep?.type, "aux_pane");
@@ -126,7 +126,9 @@ from test_engine import modify_docx, make_run, W, Path, etree
 def edit(body):
     first = body[2].find(W + 'r/' + W + 't')
     suffix = make_run(first.text[7:])
-    first.text = first.text[:7]
+    link = etree.SubElement(body[2], W + 'hyperlink', {W + 'anchor': 'training'})
+    link.append(make_run(first.text[1:7]))
+    first.text = first.text[:1]
     props = etree.Element(W + 'rPr')
     etree.SubElement(props, W + 'b')
     suffix.insert(0, props)
@@ -138,10 +140,13 @@ modify_docx(Path(sys.argv[2]), edit)`,
   assert.equal(review.counts.pending, 2);
   const [para, table] = (await call("app_get_session")).hunks;
   assert.equal(para.old_text, para.new_text);
+  assert.deepEqual(para.rewrite_spans, [{ marker: "【超链接1】", start: 1, end: 7 }]);
   assert.equal(para.inline_ops[1].after.b, "1");
   assert.equal(para.inline_ops[1].text, para.new_text.slice(7));
   assert.equal(table.editable, false);
-  const edit = { hunk_id: para.id, round: review.round, expected_hash: para.cand_xml_hash, text: para.new_text + "作者补写。" };
+  const expected = para.new_text + "作者补写。";
+  const edit = { hunk_id: para.id, round: review.round, expected_hash: para.cand_xml_hash,
+    text: expected.slice(0, 1) + "【超链接1】" + expected.slice(7) };
   if (codex) {
     const url = new URL(review.review_url);
     assert.equal(url.hostname, "127.0.0.1");
@@ -164,7 +169,7 @@ modify_docx(Path(sys.argv[2]), edit)`,
     fs.writeFileSync(candidate, snapshot);
     assert.ok((await (await panel("app_rewrite_paragraph", edit)).json()).structuredContent.ok);
     const [author, other] = (await (await panel("app_get_session")).json()).structuredContent.hunks;
-    assert.equal(author.new_text, edit.text);
+    assert.equal(author.new_text, expected);
     assert.equal(author.status, "approved");
     assert.equal(author.inline_ops.at(-1).after.b, "1");
     assert.equal(other.comment, "核对表格");
@@ -183,7 +188,7 @@ modify_docx(Path(sys.argv[2]), edit)`,
     assert.equal(openRes.result.structuredContent.review_url, undefined);
     assert.ok((await call("app_rewrite_paragraph", edit)).ok);
     assert.equal((await call("open_diff_review", { sync: true })).counts.approved, 1);
-    assert.equal((await call("app_get_session")).hunks[0].new_text, edit.text);
+    assert.equal((await call("app_get_session")).hunks[0].new_text, expected);
   }
   console.log(codex ? "ALL CODEX REVIEW TESTS PASSED" : "ALL MCP SMOKE TESTS PASSED");
 } finally {

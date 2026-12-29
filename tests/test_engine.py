@@ -273,9 +273,55 @@ def count_omath(docx_path: Path) -> int:
     return sum(1 for _ in root.iter(f"{M}oMath"))
 
 
+def check_protected_rewrite(root: Path) -> None:
+    source = root / "references.docx"
+    build_sample_docx(source)
+
+    def with_references(body):
+        p = body[3]  # Three inline equations, followed by a split REF and a hyperlink.
+        for tag, val in [("fldChar", "begin"), ("instrText", " RE"), ("instrText", "F _Ref1 \\h "),
+                         ("fldChar", "separate"), ("t", "图1"), ("fldChar", "end")]:
+            run = etree.SubElement(p, W + "r")
+            if val == "begin":
+                etree.SubElement(run, W + "lastRenderedPageBreak")
+            element = etree.SubElement(run, W + tag)
+            if tag == "fldChar":
+                element.set(W + "fldCharType", val)
+            else:
+                element.text = val
+        link = etree.SubElement(p, W + "hyperlink", {W + "anchor": "_Ref1"})
+        link.append(make_run("链接"))
+
+    def protected_xml():
+        with zipfile.ZipFile(candidate) as z:
+            p = etree.fromstring(z.read("word/document.xml")).find(W + "body")[3]
+            return [etree.tostring(n, method="c14n") for n in p if n.tag != W + "r"
+                    or n.find(W + "t") is None or n.findtext(W + "t") == "图1"]
+
+    prep = run_engine(["prepare", "--docx", str(source)])["session"]
+    candidate = Path(prep["candidate_path"])
+    modify_docx(candidate, with_references)
+    args = ["--session-dir", prep["session_dir"]]
+    run_engine(["sync", *args])
+    h = run_engine(["get-session", *args])["session"]["hunks"][0]
+    before = candidate.read_bytes()
+    protected = protected_xml()
+    rewrite = ["rewrite", *args, "--round", "1", "--hunk-id", h["id"], "--expected-hash", h["cand_xml_hash"]]
+    template = "改写【公式1】和【公式2】及【公式3】，见【交叉引用1】与【超链接1】。"
+    for bad in (template.replace("【交叉引用1】", ""), template.replace("【超链接1】", "【交叉引用1】"),
+                template.replace("【交叉引用1】与【超链接1】", "【超链接1】与【交叉引用1】")):
+        assert run_engine([*rewrite, "--text=" + bad], expect_ok=False)["error"] == "INVALID_REWRITE"
+        assert candidate.read_bytes() == before
+    run_engine([*rewrite, "--text=" + template])
+    edited = run_engine(["get-session", *args])["session"]["hunks"][0]
+    assert edited["editable"] and edited["new_text"].endswith("，见图1与链接。")
+    assert protected_xml() == protected
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        check_protected_rewrite(root)
         target_docx = root / "sample_thesis.docx"
         build_sample_docx(target_docx)
         orig_omath = count_omath(target_docx)
@@ -449,7 +495,7 @@ def main() -> None:
 
         run_engine(["sync", "--session-dir", str(sdir3), "--round-summary=图片与表格测试"])
         sess3 = run_engine(["get-session", "--session-dir", str(sdir3)])["session"]
-        assert sess3["render_format"] == "rich_v3"
+        assert sess3["render_format"] == "rich_v4"
         assert any(h["kind"] == "table_insert" and h["table_diff"]["schema"] == "v2" for h in sess3["hunks"])
         assert any("⟨IMG:word/media/image1.png#" in h["old_text"] and "⟨IMG:word/media/image1.png#" in h["new_text"] for h in sess3["hunks"])
 

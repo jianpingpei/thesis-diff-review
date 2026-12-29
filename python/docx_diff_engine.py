@@ -56,7 +56,7 @@ CHAPTER_RE = re.compile(r"^第\s*\d+\s*章")
 SECTION_RE = re.compile(r"^(\d+\.\d+(?:\.\d+){0,2})\s+")
 TOKEN_RE = re.compile(r"⟨[^⟩]+⟩|[A-Za-z0-9_.\-%/+]+|[\u4e00-\u9fff]|[^\s]|\s+")
 MATH_FORMAT_VERSION = "latex_v1"
-RENDER_FORMAT_VERSION = "rich_v3"
+RENDER_FORMAT_VERSION = "rich_v4"
 EQ_NUM_ONLY_RE = re.compile(r"^\s*[（(]?\s*\d+-\d+[a-zA-Z]?\s*[）)]?\s*$")
 
 UNICODE_TO_LATEX: dict[str, str] = {
@@ -793,34 +793,116 @@ def detect_heading_level(p_el: etree._Element, text: str, heading_styles: dict[s
     return None
 
 
+PROTECTED_MARKER = re.compile(r"(【(?:公式|交叉引用|超链接)[0-9]+】)")
+
+
+def field_kind(instruction: str) -> str | None:
+    match = re.match(r"\s*(REF|PAGEREF|NOTEREF|HYPERLINK)\s+\S", instruction, re.I)
+    if not match:
+        return None
+    return "超链接" if match[1].upper() == "HYPERLINK" else "交叉引用"
+
+
 def editable_segments(p: etree._Element):
-    """Only edit plain text runs. Inline equations separate independently editable spans."""
+    """Keep protected XML in place, exposing only the text runs between objects."""
     if p.tag != W + "p" or (p.find(M + "oMath") is not None and _is_standalone_equation_paragraph(p)):
         return None
     groups = [[]]
-    for child in p:
+    objects = []
+    counts = {}
+    children = iter(p)
+    for child in children:
         if child.tag == W + "pPr":
             continue
         if child.tag == M + "oMath":
-            groups.append([])
-        elif child.tag == W + "r" and all(n.tag in (W + "rPr", W + "t") for n in child):
-            groups[-1].extend(child.findall(W + "t"))
+            kind, visible = "公式", format_math_element(child)
+        elif child.tag in (W + "hyperlink", W + "fldSimple"):
+            kind = "超链接" if child.tag == W + "hyperlink" else field_kind(child.get(W + "instr", ""))
+            if not kind or any(n.tag in (W + "drawing", W + "object") for n in child.iter()):
+                return None
+            visible = extract_inline_text(child, {}, {})
+        elif child.tag == W + "r":
+            parts = [n for n in child if n.tag not in (W + "rPr", W + "lastRenderedPageBreak")]
+            if all(n.tag == W + "t" for n in parts):
+                groups[-1].extend(parts)
+                continue
+            if len(parts) != 1 or parts[0].tag != W + "fldChar" or parts[0].get(W + "fldCharType") != "begin":
+                return None
+            # Word may split a REF instruction and its displayed result across many runs.
+            instruction, result = [], []
+            separated = False
+            for run in children:
+                if run.tag != W + "r":
+                    return None
+                fields = [n for n in run if n.tag not in (W + "rPr", W + "lastRenderedPageBreak")]
+                if len(fields) == 1 and fields[0].tag == W + "fldChar":
+                    boundary = fields[0].get(W + "fldCharType")
+                    if boundary == "end" and separated:
+                        break
+                    if boundary != "separate" or separated:
+                        return None
+                    separated = True
+                elif not separated and all(n.tag == W + "instrText" for n in fields):
+                    instruction.extend(n.text or "" for n in fields)
+                elif separated and all(n.tag == W + "t" for n in fields):
+                    result.extend(n.text or "" for n in fields)
+                else:
+                    return None
+            else:
+                return None
+            kind, visible = field_kind("".join(instruction)), "".join(result)
+            if not kind:
+                return None
         else:
             return None
-    return groups if any(groups) else None
+        counts[kind] = counts.get(kind, 0) + 1
+        objects.append((f"【{kind}{counts[kind]}】", visible, child))
+        groups.append([])
+    return (groups, objects) if any(groups) else None
 
 
-def replace_paragraph(p: etree._Element, text: str) -> None:
-    groups = editable_segments(p)
-    tokens = [format_math_element(eq) for eq in p.findall(M + "oMath")]
-    pieces = re.split(r"(⟨[^⟩]*⟩)", text)
-    if groups is None or pieces[1::2] != tokens:
-        raise ValueError("请按原顺序保留所有公式标记。")
-    for nodes, replacement in zip(groups, pieces[::2]):
+def rewrite_spans(p: etree._Element, text: str) -> list | None:
+    segments = editable_segments(p)
+    if segments is None or PROTECTED_MARKER.search(text):
+        return None
+    groups, objects = segments
+    spans = []
+    offset = 0
+    for nodes, (marker, visible, _) in zip(groups, objects):
+        offset += sum(len(n.text or "") for n in nodes)
+        if not text.startswith(visible, offset):
+            return None
+        spans.append({"marker": marker, "start": offset, "end": offset + len(visible)})
+        offset += len(visible)
+    return spans
+
+
+def replace_paragraph(p: etree._Element, text: str) -> str:
+    segments = editable_segments(p)
+    if segments is None:
+        raise ValueError("此段包含无法直接重写的结构。")
+    groups, objects = segments
+    # Existing v1.4.0 panels send formula-only edits with expanded math tokens.
+    if objects and not PROTECTED_MARKER.search(text) and all(node.tag == M + "oMath" for _, _, node in objects):
+        legacy = re.split(r"(⟨(?:M:[^⟩]*|公式)⟩)", text)
+        if legacy[1::2] == [visible for _, visible, _ in objects]:
+            legacy[1::2] = [marker for marker, _, _ in objects]
+            text = "".join(legacy)
+    pieces = PROTECTED_MARKER.split(text)
+    if pieces[1::2] != [marker for marker, _, _ in objects]:
+        raise ValueError("请按原顺序保留所有公式、交叉引用和超链接标记。")
+    pieces[1::2] = [visible for _, visible, _ in objects]
+    for idx, (nodes, replacement) in enumerate(zip(groups, pieces[::2])):
         if not nodes:
-            if replacement:
-                raise ValueError("公式之间没有正文可替换，请保留原有公式位置。")
-            continue
+            if not replacement:
+                continue
+            # Adjacent protected objects have no text run to receive a new phrase.
+            run = etree.Element(W + "r")
+            if idx < len(objects):
+                objects[idx][2].addprevious(run)
+            else:
+                p.append(run)
+            nodes.append(etree.SubElement(run, W + "t"))
         original = "".join(n.text or "" for n in nodes)
         if original == replacement:
             continue
@@ -840,7 +922,7 @@ def replace_paragraph(p: etree._Element, text: str) -> None:
                 node.text = value
                 if value.strip() != value:
                     node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-
+    return "".join(pieces)
 
 
 def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
@@ -865,6 +947,7 @@ def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, 
         if child.tag == f"{W}p":
             styles = []
             text = extract_inline_text(child, rels, media_hashes, styles)
+            spans = rewrite_spans(child, text)
             lvl = detect_heading_level(child, text, heading_styles)
             if lvl is not None:
                 heading_stack[lvl - 1] = text.strip()
@@ -878,7 +961,8 @@ def parse_docx_blocks(docx_path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                     "tag": "p",
                     "text": text,
                     "styles": styles,
-                    "editable": editable_segments(child) is not None,
+                    "editable": spans is not None,
+                    "rewrite_spans": spans,
                     "paragraph_format": paragraph_format(child),
                     "rows": None,
                     "table_title": "",
@@ -1402,6 +1486,7 @@ def build_raw_hunks(base_blocks: list[dict[str, Any]], cand_blocks: list[dict[st
                 "cand_xml_hash": combined_xml_hash(c_slice),
                 "inline_ops": compute_inline_diff(old_text, new_text, before.get("styles", []), after.get("styles", [])),
                 "editable": bool(after.get("editable") and len(b_slice) <= 1 and before.get("tag", "p") == "p"),
+                "rewrite_spans": after.get("rewrite_spans"),
                 "old_paragraph_format": before.get("paragraph_format", {}),
                 "new_paragraph_format": after.get("paragraph_format", {}),
                 "table_diff": table_diff,
@@ -1590,6 +1675,7 @@ def upgrade_session_math_if_needed(session: dict[str, Any], session_file: Path) 
         "new_text",
         "inline_ops",
         "editable",
+        "rewrite_spans",
         "old_paragraph_format",
         "new_paragraph_format",
         "table_diff",
@@ -2003,7 +2089,9 @@ def cmd_rewrite(args: argparse.Namespace) -> None:
             if end != start + 1 or body is None or not 0 <= start < len(body):
                 emit(changed, 1)
             try:
-                replace_paragraph(body[start], text)
+                text = replace_paragraph(body[start], text)
+                if text == target["new_text"]:
+                    raise ValueError("请输入修改后的单段正文。")
             except ValueError as exc:
                 emit({"ok": False, "error": "INVALID_REWRITE", "message": str(exc)}, 1)
             with zipfile.ZipFile(edited, "w") as dst:

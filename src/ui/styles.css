@@ -693,6 +693,17 @@ dialog p { color: var(--text-muted); }
 #rewrite-modal label { display: block; margin: 12px 0 6px; color: var(--accent); font-weight: 600; }
 #rewrite-text { display: block; width: 100%; background: var(--surface); color: var(--text); font: 17px/1.85 var(--font-serif); padding: 10px 14px; border: 1px solid var(--border); border-radius: 4px; resize: vertical; }
 #rewrite-hint, #rewrite-error { margin: 8px 0 0; font-size: 13px; }
+#rewrite-objects:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 14px;
+  margin-top: 10px;
+  max-height: 15dvh;
+  overflow: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.object-marker { color: var(--accent); margin-right: 3px; }
 #rewrite-error { color: var(--del); }
 .dialog-buttons { justify-content: flex-end; margin-top: 20px; }
 .dialog-head { display: flex; align-items: center; justify-content: space-between; }

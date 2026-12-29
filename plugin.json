@@ -2,7 +2,7 @@
   "name": "thesis-diff-review",
   "displayName": "Thesis Diff Review",
   "description": "Review DOCX text and formatting changes, rewrite paragraphs, approve or reject edits with comments, and finalize the reviewed document with a backup.",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "author": {
     "name": "muguo",
     "url": "https://github.com/jianpingpei"

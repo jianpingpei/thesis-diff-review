@@ -66,6 +66,7 @@ interface HistoryEntry {
 
 interface Hunk {
   editable?: boolean;
+  rewrite_spans?: { marker: string; start: number; end: number }[] | null;
   rewritten?: boolean;
   cand_xml_hash: string;
   old_paragraph_format?: WordStyle;
@@ -142,7 +143,7 @@ const FILTER_OPTIONS: Array<{ key: "all" | HunkStatus; label: string }> = [
   { key: "reverted", label: "已放弃" },
 ];
 
-const app = new App({ name: "thesis-diff-review", version: "1.4.0" });
+const app = new App({ name: "thesis-diff-review", version: "1.4.1" });
 const localPanel = location.hostname === "127.0.0.1" && /^#[a-f0-9]{48}$/.test(location.hash);
 const reviewToken = location.hash.slice(1);
 if (localPanel) window.addEventListener("hashchange", () => location.reload());
@@ -1215,20 +1216,36 @@ function editParagraph(h: Hunk) {
     original.append(label("split-label", "原稿"));
     appendRichText(original, h.old_text, "base");
   }
-  const formulas: string[] = [];
-  const initial = h.new_text.replace(/⟨(?:M:[^⟩]*|公式)⟩/g, token => {
-    formulas.push(token);
-    return "【公式" + formulas.length + "】";
-  });
+  const spans = h.rewrite_spans ?? [];
+  const legend = document.getElementById("rewrite-objects")!;
+  legend.replaceChildren();
+  // Python offsets count Unicode code points, not UTF-16 code units.
+  const chars = Array.from(h.new_text);
+  let initial = "";
+  let offset = 0;
+  for (const { marker, start, end } of spans) {
+    initial += chars.slice(offset, start).join("") + marker;
+    offset = end;
+    const entry = document.createElement("span");
+    entry.append(label("object-marker", marker));
+    const visible = chars.slice(start, end).join("");
+    if (marker.startsWith("【公式")) appendRichText(entry, visible);
+    else entry.append(visible || "无显示文字");
+    legend.append(entry);
+  }
+  initial += chars.slice(offset).join("");
   document.getElementById("rewrite-title")!.textContent = "重写段落 · " + h.id;
   document.getElementById("rewrite-hint")!.textContent =
-    (formulas.length ? "请按顺序保留公式标记。" : "") + "替换后此段自动通过，定稿时才写入原文件。";
+    (spans.length ? "请按顺序保留全部标记，只修改周围的文字。" : "") + "替换后此段自动通过，定稿时才写入原文件。";
   function validate() {
     const value = rewriteText.value;
-    const tokens = value.match(/【公式\d+】/g) ?? [];
-    rewriteError.textContent = /[\r\n\t]/.test(value) ? "请只输入一个段落，去掉换行和制表符。"
-      : tokens.length !== formulas.length || tokens.some((token, i) => token !== "【公式" + (i + 1) + "】")
-      ? "请按原顺序保留所有公式标记。" : "";
+    const tokens = value.match(/【(?:公式|交叉引用|超链接)\d+】/g) ?? [];
+    rewriteError.textContent = "";
+    if (/[\r\n\t]/.test(value)) {
+      rewriteError.textContent = "请只输入一个段落，去掉换行和制表符。";
+    } else if (tokens.length !== spans.length || spans.some((span, i) => tokens[i] !== span.marker)) {
+      rewriteError.textContent = "请按原顺序保留所有公式、交叉引用和超链接标记。";
+    }
     rewriteSubmit.disabled = !!rewriteError.textContent || !value.trim() || value === initial;
   }
   rewriteText.oninput = validate;
@@ -1244,7 +1261,7 @@ function editParagraph(h: Hunk) {
   rewriteForm.onsubmit = async event => {
     event.preventDefault();
     if (session !== currentSession || rewriteSubmit.disabled) return;
-    const text = rewriteText.value.replace(/【公式(\d+)】/g, (_, index) => formulas[Number(index) - 1]);
+    const text = rewriteText.value;
     rewriteSubmit.disabled = rewriteCancel.disabled = rewriteReset.disabled = rewriteText.disabled = true;
     rewriteSubmit.textContent = "保存中…";
     try {
