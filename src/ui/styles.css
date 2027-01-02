@@ -688,11 +688,15 @@ dialog {
 dialog::backdrop { background: #0b1e265e; }
 dialog strong { font-size: 16px; }
 dialog p { color: var(--text-muted); }
-#rewrite-modal { width: min(680px, 94vw); max-height: 92dvh; padding: clamp(14px, 3vw, 26px); }
+#rewrite-modal, #prompt-modal { width: min(680px, 94vw); max-height: 92dvh; padding: clamp(14px, 3vw, 26px); }
 #rewrite-original:not(:empty) { margin: 14px 0; max-height: 22dvh; overflow: auto; font: 16px/1.75 var(--font-serif); white-space: pre-wrap; overflow-wrap: anywhere; }
 #rewrite-modal label { display: block; margin: 12px 0 6px; color: var(--accent); font-weight: 600; }
-#rewrite-text { display: block; width: 100%; background: var(--surface); color: var(--text); font: 17px/1.85 var(--font-serif); padding: 10px 14px; border: 1px solid var(--border); border-radius: 4px; resize: vertical; }
-#rewrite-hint, #rewrite-error { margin: 8px 0 0; font-size: 13px; }
+#rewrite-text, #prompt-text { display: block; width: 100%; background: var(--surface); color: var(--text); padding: 10px 14px; border: 1px solid var(--border); border-radius: 4px; resize: vertical; }
+#rewrite-text { font: 17px/1.85 var(--font-serif); }
+#prompt-text { margin-top: 12px; font: 15px/1.75 var(--font-sans); }
+#prompt-reset { color: var(--accent); }
+#prompt-modal button:disabled { opacity: .55; cursor: default; }
+#rewrite-hint, #rewrite-error, #prompt-hint { margin: 8px 0 0; font-size: 13px; }
 #rewrite-objects:not(:empty) {
   display: flex;
   flex-wrap: wrap;

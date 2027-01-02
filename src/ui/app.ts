@@ -143,7 +143,7 @@ const FILTER_OPTIONS: Array<{ key: "all" | HunkStatus; label: string }> = [
   { key: "reverted", label: "已放弃" },
 ];
 
-const app = new App({ name: "thesis-diff-review", version: "1.4.1" });
+const app = new App({ name: "thesis-diff-review", version: "1.4.2" });
 const localPanel = location.hostname === "127.0.0.1" && /^#[a-f0-9]{48}$/.test(location.hash);
 const reviewToken = location.hash.slice(1);
 if (localPanel) window.addEventListener("hashchange", () => location.reload());
@@ -994,6 +994,7 @@ const progress = document.getElementById("progress") as HTMLProgressElement;
 const btnNext = document.getElementById("btn-next-pending") as HTMLButtonElement;
 const navModal = document.getElementById("nav-modal") as HTMLDialogElement;
 const batchModal = document.getElementById("batch-modal") as HTMLDialogElement;
+const promptModal = document.getElementById("prompt-modal") as HTMLDialogElement;
 const shortcuts = document.getElementById("shortcuts") as HTMLDialogElement;
 const outline = document.getElementById("outline")!;
 const outlineList = document.getElementById("outline-list")!;
@@ -1160,8 +1161,7 @@ function renderHeaderAndFooter() {
   btnPrimarySubmit.classList.toggle("hidden", pending || finalized || !counts.total);
   btnPrimarySubmit.disabled = pending || finalized || !counts.total;
   const rework = counts.rejected || counts.reverted;
-  if (localPanel) btnPrimarySubmit.textContent = rework ? "复制返工指令给 Codex" : "复制定稿指令给 Codex";
-  else btnPrimarySubmit.textContent = rework ? "提交返工意见" : "提交定稿指令";
+  btnPrimarySubmit.textContent = rework ? "编辑返工提示词" : "编辑定稿提示词";
   const status = currentSession?.status;
   statusBadgeEl.className = status ? "session-status status-" + status : "hidden";
   statusBadgeEl.textContent = finalized ? "已定稿" : status === "approved" ? "全部通过" : "审阅中";
@@ -1518,6 +1518,7 @@ function render() {
 function applyPayload(payload: SessionPayload | undefined) {
   if (!payload) return;
   if (rewriteModal.open) rewriteModal.close();
+  if (promptModal.open) promptModal.close();
   if (payload.session_dir !== currentSession?.session_dir || payload.round !== currentSession?.round) {
     editingId = focusedId = search.value = "";
     activeFilter = "all";
@@ -1576,38 +1577,81 @@ async function handleBatchApprove() {
 }
 
 async function handlePrimarySubmit() {
-  if (!currentSession?.session_dir) return;
-  if (!(await flushAllCommentSaves())) return;
-  const hunks = currentSession.hunks ?? [];
-  const counts = computeCounts(hunks);
-  const allApproved = counts.pending === 0 && counts.rejected === 0 && counts.reverted === 0 && counts.total > 0;
+  const review = currentSession;
+  if (!review?.session_dir || !(await flushAllCommentSaves())) return;
+  if (review !== currentSession || promptModal.open || btnPrimarySubmit.disabled) return;
+  const counts = computeCounts(review.hunks ?? []);
+  const allApproved = counts.approved === counts.total;
 
-  const session = `论文审阅会话 ${currentSession.session_id} 第 ${currentSession.round} 轮`;
-  const messageText = allApproved
+  const session = `论文审阅会话 ${review.session_id} 第 ${review.round} 轮`;
+  const initial = allApproved
     ? `${session} 的 ${counts.approved} 条修改均已通过。请核对反馈，备份并写入正式稿，按项目要求验收。`
     : `${session} 已审完。请读取我的批注，先回退放弃项，再修订未通过项，完成后重新打开审阅面板。`;
 
-  const caps = localPanel ? undefined : app.getHostCapabilities();
-  if (caps?.message) {
-    try {
-      const result = await app.sendMessage({
-        role: "user",
-        content: [{ type: "text", text: messageText }],
-      });
-      if (!result.isError) {
-        showToast("已提交至对话窗口");
-        return;
+  const form = promptModal.querySelector("form")!;
+  const text = form.querySelector("textarea")!;
+  const hint = document.getElementById("prompt-hint")!;
+  const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
+  const reset = document.getElementById("prompt-reset") as HTMLButtonElement;
+  const cancel = document.getElementById("prompt-cancel") as HTMLButtonElement;
+  const send = !localPanel && !!app.getHostCapabilities()?.message;
+  document.getElementById("prompt-title")!.textContent = allApproved ? "定稿提示词" : "返工提示词";
+  submit.textContent = send ? "发送到对话" : "复制提示词";
+  const instructions = send ? "确认后将这段提示词发送到当前对话。" : "复制后，请粘贴到当前对话并发送。";
+  function validate() {
+    submit.disabled = !text.value.trim();
+    reset.disabled = text.value === initial;
+    if (hint.textContent !== instructions) hint.textContent = instructions;
+  }
+  text.oninput = validate;
+  reset.onclick = () => {
+    text.value = initial;
+    validate();
+    text.focus();
+  };
+  cancel.onclick = () => promptModal.close();
+  promptModal.oncancel = e => {
+    if (text.readOnly) e.preventDefault();
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (submit.disabled || review !== currentSession) return;
+    const message = text.value;
+    text.readOnly = submit.disabled = cancel.disabled = reset.disabled = true;
+    hint.textContent = send ? "正在发送…" : "正在复制…";
+    let sent = false;
+    if (send) {
+      try {
+        const result = await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: message }],
+        });
+        sent = !result.isError;
+      } catch {
+        // A host may advertise messaging but reject the request. Offer the same text for copying.
       }
-    } catch {
-      // Fallback below
     }
-  }
-  try {
-    await navigator.clipboard.writeText(messageText);
-    showToast("指令已复制，请粘贴到当前对话并发送");
-  } catch {
-    window.prompt("请复制指令，粘贴到当前对话并发送", messageText);
-  }
+    if (review !== currentSession) return;
+    try {
+      if (!sent) await navigator.clipboard.writeText(message);
+    } catch {
+      if (review !== currentSession) return;
+      text.readOnly = cancel.disabled = false;
+      validate();
+      hint.textContent = "请手动复制选中的提示词，粘贴到当前对话并发送。";
+      text.select();
+      return;
+    }
+    if (review !== currentSession) return;
+    promptModal.close();
+    showToast(sent ? "已提交至对话窗口" : "提示词已复制，请粘贴到当前对话并发送");
+  };
+  text.readOnly = cancel.disabled = false;
+  text.value = initial;
+  validate();
+  toastEl.classList.add("hidden");
+  promptModal.showModal();
+  text.setSelectionRange(initial.length, initial.length);
 }
 
 function applyHostContext(ctx: ReturnType<App["getHostContext"]> | undefined) {

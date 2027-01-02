@@ -14,10 +14,10 @@ Review DOCX revisions in **Codex** or **Antigravity**. Compare text, formatting,
 | Codex | 内置浏览器或本机浏览器 | [Codex ZIP][codex-zip] | [安装 Codex 插件](#codex-预编译包) |
 | Antigravity | 桌面端侧边栏 | [Antigravity ZIP][antigravity-zip] | [安装 Antigravity 插件](#antigravity-预编译包) |
 
-[v1.4.0 发布说明](https://github.com/jianpingpei/thesis-diff-review/releases/tag/v1.4.0) · [SHA-256 校验文件](https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.0/SHA256SUMS.txt)
+[v1.4.2 发布说明](https://github.com/jianpingpei/thesis-diff-review/releases/tag/v1.4.2) · [SHA-256 校验文件](https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.2/SHA256SUMS.txt)
 
-[codex-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.0/thesis-diff-review-codex-v1.4.0.zip
-[antigravity-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.0/thesis-diff-review-v1.4.0.zip
+[codex-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.2/thesis-diff-review-codex-v1.4.2.zip
+[antigravity-zip]: https://github.com/jianpingpei/thesis-diff-review/releases/download/v1.4.2/thesis-diff-review-v1.4.2.zip
 
 <p align="center">
   <img src="assets/preview.png" alt="Thesis Diff Review 面板，显示修改目录、段落差异、公式和表格" width="1100" />
@@ -46,7 +46,7 @@ Review DOCX revisions in **Codex** or **Antigravity**. Compare text, formatting,
   - `katex.min.css` 与 20 个 `.woff2` 字体全部转为 base64 内联打包进单文件 `dist/app.html`，零外链请求，满足严格 CSP 隔离环境。
 - **逐条审批与自动回传 / Per-Hunk Review Loop**
   - 每条修改支持 **通过（a）**、**不通过（r）+ 行内批注**、**放弃修改（u）**，批注自动防抖保存至本地 `session.json`。
-  - 支持 `app.sendMessage()` 的面板可把指令发回对话。浏览器版会复制指令，粘贴到当前对话发送即可。
+  - 审完后，点击「编辑返工提示词」或「编辑定稿提示词」。面板会填入本轮会话信息和默认指令。可以自由改写，也可以点「恢复默认」。确认后，支持 `app.sendMessage()` 的面板将提示词发回对话，浏览器版则复制到剪贴板。
 - **隔离修改与多轮保护 / Staging Isolation & Lock Guard**
   - 所有编辑仅发生在 `candidate.docx` 上，只读保留 `base.docx`。
   - 进入下一轮同步时，自动校验已标记“通过”的段落 XML 哈希；一旦被误改立即拦截（`LOCKED_HUNK_MODIFIED`）。
@@ -91,7 +91,7 @@ codex mcp get review
 
 ### Codex 使用说明
 
-打开新的 Codex 对话，输入「请润色论文摘要，打开 Diff 面板让我逐条审阅」。在浏览器面板审完后，点击「复制返工指令给 Codex」或「复制定稿指令给 Codex」，粘贴回当前对话并发送。若新对话未加载插件，重启 Codex 后再试。
+打开新的 Codex 对话，输入「请润色论文摘要，打开 Diff 面板让我逐条审阅」。在浏览器面板审完后，编辑返工或定稿提示词，点击「复制提示词」，粘贴回当前对话并发送。若新对话未加载插件，重启 Codex 后再试。
 
 - `open_diff_review` 返回 `review_url`。可用 Codex 内置浏览器或本机浏览器打开。支持原生 MCP Apps 的宿主也可直接加载同一面板。
 - 本机链接只绑定当前会话和轮次。重新打开该会话、执行回退、完成定稿或退出 MCP 进程时旧链接失效，最长有效期为 12 小时。可用 `sync: false` 重新查看。页面可以读取本轮内容和图片、保存审阅决定、重写候选段落或批量通过待审项。写回正式稿需由 Codex 调用定稿工具。

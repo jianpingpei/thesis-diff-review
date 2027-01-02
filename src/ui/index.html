@@ -85,7 +85,7 @@
       <div class="footer-actions">
         <button id="btn-batch-approve" class="btn hidden">其余全部通过</button>
         <button id="btn-next-pending" class="btn primary hidden">下一条待审</button>
-        <button id="btn-primary-submit" class="btn primary hidden" disabled>提交</button>
+        <button id="btn-primary-submit" class="btn primary hidden" aria-haspopup="dialog" disabled>编辑提示词</button>
       </div>
     </footer>
   </div>
@@ -121,6 +121,20 @@
       <div class="dialog-buttons">
         <button type="button" class="btn" id="rewrite-reset">恢复候选稿</button>
         <button type="submit" class="btn primary">替换并通过</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="prompt-modal" aria-labelledby="prompt-title">
+    <form>
+      <div class="dialog-head">
+        <strong id="prompt-title"></strong>
+        <button type="button" id="prompt-reset">恢复默认</button>
+      </div>
+      <textarea id="prompt-text" rows="6" aria-labelledby="prompt-title" aria-describedby="prompt-hint" required autofocus></textarea>
+      <p id="prompt-hint" role="status"></p>
+      <div class="dialog-buttons">
+        <button type="button" class="btn" id="prompt-cancel">取消</button>
+        <button type="submit" class="btn primary"></button>
       </div>
     </form>
   </dialog>

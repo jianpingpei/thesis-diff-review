@@ -70,7 +70,7 @@ try {
   const openTool = tools.find((t) => t.name === "open_diff_review");
   assert.ok(openTool);
   const uri = openTool._meta?.ui?.resourceUri;
-  assert.equal(uri, "ui://thesis-diff/app-v6.html");
+  assert.equal(uri, "ui://thesis-diff/app-v7.html");
   assert.equal(openTool._meta?.["openai/ui"]?.entrypoints[0].type, "thread");
   const ep = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0];
   assert.equal(ep?.type, "aux_pane");
